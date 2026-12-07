@@ -1,4 +1,4 @@
-"""Tensor and space helpers used by HAPPO; no game environment factories."""
+"""Tensor and space helpers used by HAPPO."""
 import numpy as np
 import torch
 

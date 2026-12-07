@@ -2,47 +2,40 @@
 import hashlib
 import json
 import os
-import copy
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import sys
 
-import numpy as np
-
+from examples.plot_action_distribution import figure_paths as action_figure_paths, write_distributions
+from harl.envs.cascade_reservoir.action_diagnostics import CorrectionDiagnostics
+from harl.common.artifact_manifest import sha256_file, verify_artifact_manifest
+from harl.common.advantages import learning_objective as configured_learning_objective
 from harl.envs.cascade_reservoir.episodes import episode_environment, positive_integer, training_windows
 from harl.envs.cascade_reservoir.periodic_evaluation import (
-    PERIODIC_EVALUATION_DAYS, select_periodic_windows)
+    PERIODIC_EVALUATION_DAYS, select_periodic_window)
 from harl.envs.cascade_reservoir.training_metrics import log_episode, StepMetricsWriter, STEP_METRIC_FIELDS
 from harl.envs.cascade_reservoir.training_sampler import TrainingWindowSampler, validate_sampling_mode
 from harl.envs.cascade_reservoir.reservoir_physics import InfeasibleCascade
-from harl.envs.cascade_reservoir.evaluation import episode_constraint_status
-from harl.envs.cascade_reservoir.storage_accounting import storage_change_summary
 from harl.envs.cascade_reservoir.trajectory_diagnostics import (
     TrajectoryDiagnosticsWriter, TRAJECTORY_DIAGNOSTIC_FIELDS)
 from harl.envs.cascade_reservoir.daily_change_diagnostics import (
     DAILY_CHANGE_FIELDS, LEVEL_BOUND_FIELDS, STATISTICS_FIELDS, daily_change_output_paths,
     flatten_output_paths, write_daily_change_csv, write_level_change_statistics_csv)
+from harl.envs.cascade_reservoir.reward import service_requirement_metadata
+from harl.envs.cascade_reservoir.ecological_violations import (
+    EcologicalViolationRecorder, write_ecological_results)
 from harl.envs.cascade_reservoir.level_ramp import (
     RampConflictWriter, ensure_ramp_conflict_csv)
 from harl.runners.cascade_reservoir_runner import (
     CascadeReservoirRunner, value_normalization_update_schedule)
 from harl.envs.cascade_reservoir.cascade_reservoir_env import (
-    ACTOR_OBSERVATION_LAYOUT, CRITIC_STATE_LAYOUT,
+    ACTOR_OBSERVATION_LAYOUT, CRITIC_STATE_LAYOUT, HORIZON_CRITIC_LAYOUT,
     actor_observation_features, critic_state_size)
 
 ROOT=Path(__file__).resolve().parents[1]
 PROVENANCE_SCHEMA = 'cascade_run_provenance_v1'
-EVIDENCE_SCHEMA = 'cascade_correctness_v3'
-
-
-def _sha256_file(path):
-    digest = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for block in iter(lambda: stream.read(1024*1024), b''):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _canonical_digest(value):
@@ -61,164 +54,6 @@ def new_run_provenance(metadata):
     return dict(identity, run_id=_canonical_digest(identity),
         source_tree_sha256=_canonical_digest(metadata['source_code_hashes']),
         data_tree_sha256=_canonical_digest(metadata['data_hashes']))
-
-
-def _require_new_output_path(path, label):
-    path = Path(path)
-    if path.exists():
-        raise ValueError(label+' must name a new path: '+str(path))
-    return path
-
-
-def _record_transport_hashes(source_code_hashes):
-    """Hash only the three modules that carry exported records to a plot."""
-    modules = ('examples/train_cascade_parallel.py',
-               'harl/envs/cascade_reservoir/correctness_diagnostics.py',
-               'examples/plot_cascade_correctness.py')
-    normalized = {str(name).replace('\\', '/'):value
-                  for name, value in source_code_hashes.items()}
-    try:
-        return {name:normalized[name] for name in modules}
-    except KeyError as exc:
-        raise ValueError('Missing source hash for experiment transport: '+str(exc.args[0])) from exc
-
-
-def _learning_evaluation_return(learning_objective, record):
-    """Select the actual objective without falling back to legacy accounting."""
-    if record.get('status') == 'failed':
-        return None
-    source = learning_objective.get('advantage_source')
-    field = ('system_evaluator_return' if source in ('shared_team', 'counterfactual_shared_team')
-             else 'mixed_evaluator_returns' if source == 'individual_mixed' else None)
-    if field is None:
-        raise ValueError('Unsupported learning objective: '+str(source))
-    value = record.get(field)
-    if value is None:
-        raise ValueError('Missing '+field+' for declared learning objective '+source)
-    if field == 'mixed_evaluator_returns':
-        values = np.asarray(value, dtype=float)
-        if values.shape != (5,) or not np.isfinite(values).all():
-            raise ValueError('mixed_evaluator_returns must be five finite returns')
-        return float(values.mean())
-    value = float(value)
-    if not np.isfinite(value):
-        raise ValueError('system_evaluator_return must be finite')
-    return value
-
-
-def validate_correctness_output(directory, other_paths=()):
-    """Reserve a new evidence directory without colliding with other outputs."""
-    if directory is None:
-        return
-    directory = Path(directory).resolve()
-    if directory.exists():
-        raise ValueError('correctness-output must name a new directory: '+str(directory))
-    for path in other_paths:
-        path = Path(path).resolve()
-        if path == directory or directory in path.parents or path in directory.parents:
-            raise ValueError('correctness-output must be separate from other experiment outputs')
-
-
-def build_correctness_payload(runners, metadata, evaluations, evaluation_failure=None,
-                              completion=None):
-    """Retain physical evidence, neutral endpoint inventories and HAPPO checks."""
-    learning_objective = metadata.get('learning_objective')
-    if not isinstance(learning_objective, dict):
-        raise ValueError('Correctness evidence requires learning-objective provenance')
-    if completion is not None and not isinstance(completion, dict):
-        raise ValueError('completion must be a run_complete mapping or None')
-    export_time = datetime.now(timezone.utc).isoformat(timespec='seconds')
-    runs = []
-    for runner in runners:
-        evaluation_records = []
-        for record in runner.periodic_evaluation_history:
-            learning_return = _learning_evaluation_return(learning_objective, record)
-            evaluation_records.append(dict(
-                evaluation_round=int(record['evaluation_round']),
-                training_steps=int(record['training_steps']), status=record.get('status'),
-                learning_evaluator_return=learning_return,
-                learning_return_basis=learning_objective['advantage_source'],
-                system_evaluator_return=record.get('system_evaluator_return'),
-                mixed_evaluator_returns=record.get('mixed_evaluator_returns'),
-                evaluator_return=record.get('evaluator_return'),
-                return_basis=record.get('evaluator_return_aggregation'),
-                ecological_flow_violation_rate=record.get('ecological_flow_violation_rate'),
-                completed_window_count=record.get('completed_window_count'),
-                successful_window_count=record.get('successful_window_count'),
-                window_count=record.get('window_count'),
-                physical_feasible=record.get('physical_feasible')))
-        records = []
-        def storage_record(row, phase, scenario_id, policy_update=None):
-            completed = bool(row.get('completed', True)) and row.get('status') not in (
-                'failed', 'not_evaluated', 'unavailable')
-            years = row.get('source_years', [])
-            initial = row.get('initial_storage_m3')
-            if initial is None and years:
-                initial = runner.data.initial_storage(years[0])
-            final = row.get('final_storage_m3') if completed else None
-            available = initial is not None and final is not None
-            record = dict(phase=phase, scenario_id=scenario_id,
-                policy_update=runner.update_count if policy_update is None else policy_update,
-                source_years=years, available=available,
-                status='ok' if completed else row.get('status', 'unavailable'))
-            record.update(episode_constraint_status(completed=completed,
-                physical_feasible=row.get('physical_feasible',
-                    bool(completed and not row.get('hard_constraint_failed', False))),
-                service_shortfalls=row.get('service_shortfalls')))
-            if initial is not None:
-                record.update(storage_change_summary(initial, final if available else None))
-            records.append(record)
-        for row in runner.episode_history:
-            storage_record(row, 'training', 'collection_episode_'+str(row['episode']),
-                           row['policy_updates_completed'])
-        for periodic in runner.periodic_evaluation_history:
-            for window in periodic['windows']:
-                storage_record(window, 'training_evaluation', window['window_id'],
-                               periodic['evaluation_round'])
-        for row in evaluations:
-            if row['seed'] == runner.seed:
-                storage_record(row, 'evaluation', 'held_out_sequence')
-        if evaluation_failure is not None and not any(row['seed'] == runner.seed for row in evaluations):
-            storage_record(dict(source_years=list(runner.data.evaluation_years),
-                                completed=False, status='not_evaluated'),
-                           'evaluation', 'held_out_sequence')
-            records[-1]['status'] = ('failed' if runner.seed == evaluation_failure['seed']
-                                     else 'not_evaluated')
-        update_records = copy.deepcopy(runner.correctness_update_history)
-        quality_history = [record['critic_quality'] for record in update_records
-                           if isinstance(record.get('critic_quality'), dict)]
-        run_critic_quality = (copy.deepcopy(quality_history[-1]) if quality_history else dict(
-            available=False, reason='No per-update Critic fit evidence was recorded', channels=[]))
-        runs.append(dict(seed=runner.seed, trajectory=runner.correctness_trajectory,
-            operation_trajectory=getattr(runner, 'operation_trajectory', None),
-            storage_records=records,
-            storage_summary={phase:dict(record_count=len(rows),
-                completed_count=sum(row['completed'] for row in rows),
-                measured_count=sum(row['available'] for row in rows))
-                for phase in ('training', 'training_evaluation', 'evaluation')
-                for rows in [[row for row in records if row['phase'] == phase]]},
-            update_records=update_records,
-            critic_quality=run_critic_quality,
-            evaluation_records=evaluation_records))
-    provenance = copy.deepcopy(metadata['provenance'])
-    if provenance.get('run_id') != metadata.get('run_id'):
-        raise ValueError('Experiment provenance run_id does not match metadata')
-    return dict(schema=EVIDENCE_SCHEMA, provenance=provenance, run_id=provenance['run_id'],
-        exported_utc=export_time, completion_status=(
-            'failed' if evaluation_failure is not None else 'complete' if completion is not None
-            else 'partial'),
-        completion=copy.deepcopy(completion), configuration=metadata, runs=runs,
-        learning_objective=copy.deepcopy(learning_objective),
-        record_transport_hashes=_record_transport_hashes(metadata['source_code_hashes']),
-        source_code_hashes=copy.deepcopy(metadata['source_code_hashes']),
-        data_hashes=copy.deepcopy(metadata['data_hashes']),
-        evaluation_failure=evaluation_failure,
-        interpretation='Independent numerical consistency checks; endpoint storage changes are inventory accounting, not constraint violations',
-        trajectory_scope='deterministic final-policy median training-only evaluation scenario per seed',
-        operation_scope='deterministic final-policy operation over five complete calendar years from the selected median training-only window; leap days retained',
-        storage_scope='all collected episodes, every periodic round and optional held-out sequence; compact initial/final inventories',
-        update_scope='all training updates; bounded summaries, no additional optimizer steps',
-        training_reliability_scope='Critic fit against realized collected returns by unique value channel; fixed-scenario learning-objective return histories for every seed')
 
 
 def _write_json_atomic(path, value):
@@ -258,7 +93,7 @@ def _artifact_entries(paths, root):
             except ValueError:
                 relative = str(candidate)
             entries.append(dict(path=relative, bytes=candidate.stat().st_size,
-                                sha256=_sha256_file(candidate)))
+                                sha256=sha256_file(candidate)))
             seen.add(candidate)
     return sorted(entries, key=lambda row: row['path'])
 
@@ -273,61 +108,6 @@ def write_artifact_manifest(path, provenance, paths, root=None):
         artifacts=_artifact_entries(paths, root))
     _write_json_atomic(path, manifest)
     return manifest
-
-
-def verify_artifact_manifest(path):
-    """Reject altered, missing or foreign-run artifacts; return the manifest."""
-    path = Path(path)
-    try:
-        manifest = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError) as exc:
-        raise ValueError('Cannot read artifact manifest: '+str(exc)) from exc
-    if not isinstance(manifest, dict) or manifest.get('schema') != 'cascade_artifact_manifest_v1':
-        raise ValueError('Unsupported artifact manifest schema')
-    run_id = manifest.get('run_id')
-    if not isinstance(run_id, str) or len(run_id) != 64:
-        raise ValueError('Artifact manifest requires a run_id')
-    entries = manifest.get('artifacts')
-    if not isinstance(entries, list) or not entries:
-        raise ValueError('Artifact manifest requires a nonempty artifacts list')
-    seen = set()
-    for entry in entries:
-        if not isinstance(entry, dict):
-            raise ValueError('Every artifact manifest entry must be an object')
-        relative = entry.get('path')
-        if not isinstance(relative, str) or not relative or relative in seen:
-            raise ValueError('Artifact paths must be distinct nonempty strings')
-        seen.add(relative)
-        artifact = Path(relative)
-        artifact = artifact if artifact.is_absolute() else path.parent/artifact
-        if not artifact.is_file():
-            raise ValueError('Artifact is missing: '+str(artifact))
-        if entry.get('bytes') != artifact.stat().st_size:
-            raise ValueError('Artifact size mismatch: '+str(artifact))
-        if entry.get('sha256') != _sha256_file(artifact):
-            raise ValueError('Artifact hash mismatch: '+str(artifact))
-    return manifest
-
-
-def save_correctness_outputs(runners, metadata, evaluations, directory, plot_python,
-                             evaluation_failure=None, completion=None):
-    """Save and verify the correctness evidence and its manifest."""
-    evidence = build_correctness_payload(runners, metadata, evaluations, evaluation_failure,
-                                         completion=completion)
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=False)
-    evidence_path = directory/'evidence.json'
-    _write_json_atomic(evidence_path, evidence)
-    from examples.plot_cascade_correctness import validate_payload
-
-    validate_payload(evidence)
-    manifest_path = directory/'manifest.json'
-    manifest = write_artifact_manifest(manifest_path, metadata['provenance'], [evidence_path],
-                                       root=directory)
-    verify_artifact_manifest(manifest_path)
-    print('Correctness evidence saved to '+str(directory.resolve()), flush=True)
-    return dict(evidence=str(evidence_path.resolve()), manifest=str(manifest_path.resolve()),
-                artifacts=len(manifest['artifacts']))
 
 
 def run_artifact_manifest_path(episode_log=None, plot_output=None):
@@ -356,30 +136,37 @@ def plot_output_paths(episode_log=None, plot_output=None, *, held_out=True):
     if stem is None:
         return {}
     path = Path(stem)
-    categories = FIGURE_CATEGORIES if held_out else ('learning',)
+    #categories = FIGURE_CATEGORIES if held_out else ('learning', 'ecological_violation_rate')
+    categories = FIGURE_CATEGORIES if held_out else ('learning','ecological_violation_rate','figure6')
     return {name: path.with_name(path.stem+'_'+name+'.png') for name in categories}
 
 
-def render_figures(payload, stem, categories, plot_python, verbose_console):
-    """Render explicitly selected categories in the plotting interpreter."""
-    subprocess.run([plot_python, str(ROOT/'examples/plot_cascade.py'),
-                    '--output-stem', str(stem), '--categories', *categories],
+def render_figures(payload, stem, figure_paths, plot_python):
+    """Render the requested PNGs and report their verified output paths."""
+    subprocess.run([plot_python, '-B', str(ROOT/'examples/plot_cascade.py'),
+                    '--output-stem', str(stem), '--categories', *figure_paths],
                    input=json.dumps(payload, allow_nan=False), text=True, check=True,
-                   stdout=None if verbose_console else subprocess.DEVNULL)
+                   stdout=subprocess.DEVNULL)
+    for path in figure_paths.values():
+        with path.open('rb') as stream:
+            if stream.read(8) != b'\x89PNG\r\n\x1a\n':
+                raise ValueError('Invalid PNG output: '+str(path.resolve()))
+        print('Saved figure '+str(path.resolve()), flush=True)
 
 
 def daily_change_output_directory(plot_output=None, episode_log=None):
-    """Place automatic daily diagnostics beside the requested run figures."""
+    """Place held-out CSVs beside the requested figures or episode log."""
     source = plot_output if plot_output is not None else episode_log
     return None if source is None else Path(source).parent
 
 
 def daily_change_paths(plot_output=None, episode_log=None, seeds=()):
+    """Reserve per-seed CSVs independently of figure generation."""
     directory = daily_change_output_directory(plot_output, episode_log)
     return daily_change_output_paths(directory, seeds)
 
 
-def save_daily_change_outputs(runners, paths, plot_python, verbose_console=False):
+def save_daily_change_outputs(runners, paths):
     """Save executed daily observations and level-change statistics."""
     if set(paths) != {runner.seed for runner in runners}:
         raise ValueError('Daily-change outputs require one path set for every evaluated seed')
@@ -413,43 +200,31 @@ def checkpoint_directories(episode_log, seeds, enabled=False):
     return {seed: path.with_name(path.stem+'_seed'+str(seed)+'_checkpoints') for seed in seeds}
 
 
-def counterfactual_credit_paths(episode_log, seeds, enabled=False):
-    if episode_log is None or not enabled:
-        return {}
-    path = Path(episode_log)
-    return {seed:path.with_name(path.stem+'_seed'+str(seed)+'_counterfactual_credit.csv.gz') for seed in seeds}
-
-
-def check_episode_inputs(data,physical,years,days,bins):
+def check_episode_inputs(data,physical,years,days,bins, *, training_cutoff=False):
     """Validate the episode view and reset observations, without a future-flow solver."""
-    env=episode_environment(data,physical,years,days,bins)
+    env=episode_environment(data,physical,years,days,bins,training_cutoff=training_cutoff)
     if len(env.data.dates) != days or env.stop-env.start != days:
         raise ValueError('Episode inputs must contain exactly episode_days daily rows')
     if env.actor_observations().shape != (5,env.observation_size) or env.state().shape != (env.state_size,):
         raise ValueError('Episode observation dimensions do not match the configured layout')
 
 
-def run_parallel_experiment(data,physical,config,args):
+def run_parallel_experiment(data, physical, config, args):
     verbose_console = config['experiment'].get('verbose_console', False)
     if not isinstance(verbose_console, bool):
         raise ValueError('verbose_console must be a boolean')
-    correctness_dir = getattr(args, 'correctness_output', None)
-    correctness_enabled = correctness_dir is not None
     days=positive_integer(config['train']['episode_length'],'episode_days')
     count=positive_integer(config['train']['n_rollout_threads'],'parallel_envs')
     episodes=positive_integer(config['experiment']['episodes'],'episodes')
     interval=positive_integer(config['experiment']['log_interval'],'log_interval')
-    eval_interval=positive_integer(config['experiment'].get('eval_interval',1),'eval_interval')
     if episodes % count:
         raise ValueError('episodes must be divisible by parallel_envs')
-    windows=training_windows(data,days)
+    bootstrap=physical.get('partial_episode_bootstrap', False)
+    windows=training_windows(data,days,require_successor=bootstrap)
     sampling_mode=validate_sampling_mode(config['experiment'].get('window_sampling','coverage_balanced'))
-    training_samplers={seed:TrainingWindowSampler(data,days,episodes,count,seed,mode=sampling_mode)
+    training_samplers={seed:TrainingWindowSampler(data,days,episodes,count,seed,mode=sampling_mode,require_successor=bootstrap)
                        for seed in config['experiment']['seeds']}
     bins=config['model']['action_bins']
-    credit_mode=config['algo'].get('happo_credit_assignment','team_gae')
-    if credit_mode not in ('team_gae','mixed_gae','counterfactual'):
-        raise ValueError('happo_credit_assignment must be team_gae, mixed_gae or counterfactual')
     trajectory_enabled=config['experiment'].get('trajectory_diagnostics',False)
     checkpoints_enabled=config['experiment'].get('save_checkpoints',False)
     if not isinstance(trajectory_enabled,bool) or not isinstance(checkpoints_enabled,bool):
@@ -463,112 +238,132 @@ def run_parallel_experiment(data,physical,config,args):
     daily_paths=step_metrics_paths(args.episode_log,config['experiment']['seeds'])
     trajectory_paths=trajectory_diagnostics_paths(args.episode_log,config['experiment']['seeds'],trajectory_enabled)
     checkpoint_dirs=checkpoint_directories(args.episode_log,config['experiment']['seeds'],checkpoints_enabled)
-    credit_paths=counterfactual_credit_paths(args.episode_log,config['experiment']['seeds'],credit_mode=='counterfactual')
     figures_only = getattr(args, 'figures_only', False)
     figure_paths={} if args.no_plot else plot_output_paths(
         args.episode_log, getattr(args, 'plot_output', None),
         held_out=not args.skip_final_evaluation)
     daily_change_paths_by_seed=({} if args.skip_final_evaluation or figures_only else daily_change_paths(
-        getattr(args, 'plot_output', None), args.episode_log,
-        config['experiment']['seeds']))
+        args.plot_output, args.episode_log, config['experiment']['seeds']))
     daily_change_directory=(None if not daily_change_paths_by_seed else
         next(iter(daily_change_paths_by_seed.values()))['csv'].parent)
-    periodic_windows=select_periodic_windows(data)
+    results_directory = daily_change_output_directory(args.plot_output, args.episode_log)
+    action_stem = args.plot_output or args.episode_log
+    action_csv = (action_stem.with_name(action_stem.stem+'_action_distribution.csv')
+                  if action_stem is not None else None)
+    action_figures = (action_figure_paths(action_stem, config['experiment']['seeds'])
+                      if figure_paths else [])
+    action_outputs = ([action_csv] if action_csv is not None else []) + action_figures
+    if action_stem is not None:
+        diag_daily, diag_summary = [action_stem.with_name(action_stem.stem+'_correction_'+kind+'.csv')
+                                    for kind in ('daily','rounds')]
+        diag_figures = [action_stem.with_name(action_stem.stem+'_correction_seed'+str(seed)+'.png')
+                        for seed in config['experiment']['seeds']] if figure_paths else []
+        action_outputs.extend([diag_daily, diag_summary, *diag_figures])
+    ecological_paths = ([] if args.skip_final_evaluation or results_directory is None else
+                        [results_directory/name for name in ('ecological_violations.csv', 'ecological_normal.csv')])
+    periodic_window = select_periodic_window(data)
     output_paths=(([] if args.episode_log is None else [args.episode_log])+
-                  flatten_output_paths(daily_change_paths_by_seed)+list(figure_paths.values())+
-                  list(trajectory_paths.values())+list(checkpoint_dirs.values())+list(credit_paths.values()))
-    validate_correctness_output(correctness_dir, output_paths)
+                  list(daily_paths.values())+flatten_output_paths(daily_change_paths_by_seed)+
+                  list(figure_paths.values())+list(trajectory_paths.values())+
+                  list(checkpoint_dirs.values())+ecological_paths+action_outputs)
     if len({path.resolve() for path in output_paths}) != len(output_paths):
         raise ValueError('Experiment output paths must be distinct')
     for path in output_paths:
         if path.exists():
             raise ValueError('Output file already exists: '+str(path))
     evaluation_years=list(data.evaluation_years)
+    validation_years = list(data.validation_years)
     print('Checking {} training windows{} ...'.format(len(windows),
           ' and the evaluation sequence' if not args.skip_final_evaluation else ''),flush=True)
-    for years in list(windows.values())+([] if args.skip_final_evaluation else [evaluation_years]):
-        check_episode_inputs(data,physical,years,days,bins)
-    for window in periodic_windows:
-        check_episode_inputs(data,physical,window['source_years'],PERIODIC_EVALUATION_DAYS,bins)
+    for years in windows.values():
+        check_episode_inputs(data,physical,years,days,bins,training_cutoff=bootstrap)
+    if not args.skip_final_evaluation:
+        check_episode_inputs(data,physical,evaluation_years,days,bins)
+    check_episode_inputs(data,physical,periodic_window['source_years'],PERIODIC_EVALUATION_DAYS,bins)
     sources=sorted(list((ROOT/'harl').rglob('*.py'))+list((ROOT/'examples').glob('*.py'))+
                    list((ROOT/'harl/configs').rglob('*.yaml')))
     if (not isinstance(data.hashes,dict) or not data.hashes or
             any(not isinstance(key,str) or not isinstance(value,str) or not value
                 for key,value in data.hashes.items())):
-        raise ValueError('Run provenance requires nonempty input data hashes')
-    team_advantage = credit_mode != 'mixed_gae'
-    critic_layout = 'shared_team' if team_advantage else 'mixed_by_reservoir'
-    learning_objective=dict(
-        advantage_source='shared_team' if team_advantage else 'individual_mixed',
-        reward_formula=('0.5 * sum(local rewards) + 0.5 * global generation reward'
-                        if team_advantage else '0.5 * own local reward + 0.5 * global generation reward'),
-        critic_reward_layout=critic_layout,
-        actor_value_channels=[0]*5 if team_advantage else list(range(5)),
-        normalization=('once_over_common_rollout_rows' if team_advantage
-                       else 'per_reservoir_over_common_rollout_rows'))
+        raise ValueError('Run configuration requires nonempty input data_hashes')
+    learning_objective = configured_learning_objective(config['algo'])
+    critic_dim = max(learning_objective['actor_value_channels']) + 1
     daily_limits=physical.get('use_daily_level_limits',True)
     raw_observation_dim=len(actor_observation_features(daily_limits))
-    actor_architecture=dict(parameter_sharing=False,network_count=5,
-        optimizer_count=5,raw_observation_dim=raw_observation_dim,
-        network_observation_dim=raw_observation_dim,
-        identity_features='implicit_in_separate_actor',
-        critic_output_dim=1 if team_advantage else 5,
+    horizon=physical.get('critic_remaining_horizon',False)
+    actor_architecture=dict(parameter_sharing=False,network_count=5,optimizer_count=5,
+        raw_observation_dim=raw_observation_dim,network_observation_dim=raw_observation_dim,
+        identity_features='implicit_in_separate_actor',critic_output_dim=critic_dim,
+        hidden_layer_norm=config['model'].get('hidden_layer_norm', False),
+        critic_network_count=critic_dim, critic_outputs_per_network=1,
         actor_observation_layout=ACTOR_OBSERVATION_LAYOUT,
-        critic_state_layout=CRITIC_STATE_LAYOUT,
-        critic_state_size=critic_state_size(daily_limits))
+        critic_state_layout=HORIZON_CRITIC_LAYOUT if horizon else CRITIC_STATE_LAYOUT,
+        critic_state_size=critic_state_size(daily_limits, horizon))
+    comparison_context=json.loads(json.dumps(dict(shared_settings=dict(
+        episode_horizon_days=days,parallel_environments=count,episodes_per_seed=episodes,
+        gamma=config['algo']['gamma'],action_bins=bins,seeds=config['experiment']['seeds'],
+        actor_temporal_weighting='uniform_rollout_rows',
+        evaluation_interval=1,
+        training_years=list(data.training_years),validation_source_years=validation_years,evaluation_source_years=evaluation_years,
+        window_sampling=sampling_mode,physical_config=physical,periodic_windows=[periodic_window],
+        device=config['device'],train=config['train'],model=config['model'],algo=config['algo']),
+        data_hashes=data.hashes),sort_keys=True,allow_nan=False))
     metadata=dict(record_type='run_configuration',collection_mode='five_year_parallel',
-        algorithm='happo',
-        value_normalization_update=value_normalization_update_schedule(config['train']['use_valuenorm']),
+        algorithm=CascadeReservoirRunner.algorithm_name,
+        value_normalization_update=value_normalization_update_schedule(
+            config['train']['use_valuenorm']),
         learning_reward_architecture=dict(alpha=0.5,
-            actor_reward=('0.5 * sum(local rewards) + 0.5 * global generation reward'
-                          if team_advantage else '0.5 * own local reward + 0.5 * global generation reward'),
-            local_reward='own power / installed capacity - own weighted relative ecological-flow deficit; '
-                'ecological-flow costs are disabled when reward penalties are disabled',
-            system_reward='0.5 * sum(local rewards) + 0.5 * global generation reward',
-            critic=('one centralized scalar team-return output' if team_advantage else
-                    'one centralized network: five mixed-return outputs'),
-            actor_advantages=('shared team GAE, normalized once over common rollout rows' if team_advantage else
-                              'own mixed-return GAE and own value output; normalize each channel over common rollout rows'),
+            actor_reward=learning_objective['reward_formula'],
+            local_reward='own power / installed capacity + signed action correction penalty - weighted relative ecological-flow and guaranteed-output deficits; '
+                'service costs are disabled when reward penalties are disabled',
+            global_reward='total power / total installed capacity - sum(weighted relative navigation-flow deficits)',
+            system_reward='0.5 * sum(local rewards) + 0.5 * global reward',
+            critic=('one centralized network with one system-return output' if critic_dim == 1 else 'five independent centralized scalar critics, one per mixed return'),
+            actor_advantages=learning_objective['advantage_source'],
+            actor_advantage_channels=([0]*5 if learning_objective['advantage_source'] == 'common_system'
+                                      else list(range(5))),
+            return_metrics=dict(evaluator_return='discounted legacy team return',
+                system_evaluator_return='discounted system return',
+                undiscounted_system_evaluator_return='sum of daily system rewards',
+                mixed_evaluator_returns='five discounted reservoir mixed returns'),
+            advantage_normalization=learning_objective['normalization'],
             actor_temporal_weighting='uniform_rollout_rows',
-            actor_objective_reduction='mean over all rollout rows; policy active masks zero forced rows',
+            actor_objective_reduction='mean over all command rows including fixed physical releases',
             actor_discount_scope='gamma remains in GAE, Monte Carlo returns and reward accounting; '
                 'no additional gamma**t multiplier on policy or entropy objectives',
             legacy_metrics='existing reward and compact CSV metrics retain legacy team-reward definitions; '
-                'return plots follow the declared learning objective',
-            update_interpretation=('shared-team sequential clipped surrogates with original likelihood factors' if team_advantage else
-                'mixed-return sequential HAPPO surrogates with original likelihood factors; '
-                'the common-return HAPPO improvement guarantee is not asserted')),
+                'system and mixed returns are recorded separately',
+            update_interpretation='five independent actors updated sequentially with the prefix likelihood ratio '
+                'using clipped PPO surrogates and the configured actor advantages'),
         episode_horizon_days=days,parallel_environments=count,collector_backend='spawn worker processes',
         episodes_per_seed=episodes,updates_per_seed=episodes//count,
         collector_steps_per_update=days*count,collector_steps_per_seed=days*episodes,
         training_years=list(data.training_years),training_year_count=len(data.training_years),
+        validation_source_years=validation_years,validation_year_count=len(validation_years),
         evaluation_source_years=evaluation_years,evaluation_year_count=len(evaluation_years),
         evaluation_labels=list(data.evaluation_labels),training_window_starts=list(windows),
         training_window_source_years=windows,policy_source='final_training_update',
         training_window_sampling=dict(mode=sampling_mode,
             coverage_scope='completed training episodes only; evaluation and partial failed batches excluded',
             seed_plans=[sampler.metadata() for sampler in training_samplers.values()]),
-        periodic_evaluation=dict(eval_interval=eval_interval,
-            episode_horizon_days=PERIODIC_EVALUATION_DAYS,windows=periodic_windows,
-            schedule='round 0, every eval_interval completed updates, and the final update',
-            action_selection='deterministic argmax; fresh environments; no training samples',
-            aggregation='arithmetic mean of all three complete windows; null metrics if any window fails',
-            violation_rate_definition='violating active reservoir-days / all active reservoir-days; '
-                'counts pooled over all three complete windows; undiscounted; null if a window fails or no requirement is active',
+        periodic_evaluation=dict(eval_interval=1,
+            episode_horizon_days=PERIODIC_EVALUATION_DAYS,windows=[periodic_window],
+            schedule='round 0 and after every completed training update',
+            action_selection='deterministic argmax in a freshly initialized environment',
+            aggregation='one fixed validation sequence shared by all seeds and rounds',
+            violation_rate_definition='violating active reservoir-days / all active reservoir-days in the completed sequence',
             violation_rate_units='fraction (plots display percent)',
-            role='fixed training-only convergence diagnostics; held-out years are reserved for final evaluation'),
+            role='validation-only learning diagnostics;' 'held-out years are reserved for final evaluation'),
         figure_paths={name:str(path.resolve()) for name,path in figure_paths.items()},
         trajectory_diagnostics=dict(enabled=trajectory_enabled,
             scope='collected training trajectories only; one row per day, environment lane and reservoir',
             files={str(seed):str(path.resolve()) for seed,path in trajectory_paths.items()},
             columns=list(TRAJECTORY_DIAGNOSTIC_FIELDS),
             values='frozen before optimization and before ValueNorm statistics change',
-            advantages=('shared team reward/value channel 0; normalized once over common rollout rows; actor-entry HAPPO factor remains separate'
-                        if team_advantage else
-                        'own mixed reward channel; per-channel common-row normalization and actor-entry HAPPO factor'),
+            advantages=learning_objective['normalization'],
             actor_temporal_weighting='uniform_rollout_rows',
             episode_time_weight='always 1.0; column retained for CSV compatibility',
-            policy_objective_weight='policy active mask only; HAPPO likelihood factor is recorded separately',
+            policy_objective_weight='policy active mask only',
             monte_carlo='realized sampled reward-to-go, not true expected values or true advantages',
             summary_windows=['all_days','first_14_days','october_may'],
             updates='observational only; no reward, action, optimizer or normalization changes'),
@@ -576,7 +371,7 @@ def run_parallel_experiment(data,physical,config,args):
             directories={str(seed):str(path.resolve()) for seed,path in checkpoint_dirs.items()},
             schedule='final completed update and every N updates if interval is positive',
             purpose='deterministic evaluation replay; training resume is not implemented'),
-        calendar='fixed consecutive daily steps with leap days retained; storage carries across source-year boundaries',
+        calendar='365 dispatch steps per source year; February 29 omitted; storage carries across source-year boundaries',
         release_bounds_scope='current_transition',
         end_storage_policy='unconstrained_within_daily_operating_bounds',
         daily_bound_alignment='action_date=t constrains the state after action t; no additional date shift',
@@ -589,8 +384,8 @@ def run_parallel_experiment(data,physical,config,args):
                            ((seed, files['ramp_conflicts_csv'])
                             for seed,files in daily_change_paths_by_seed.items())}),
         step_logging=dict(enabled=args.episode_log is not None,
-            format='compact_csv_v1',
-            record_scope='one row per environment day; scalar team metrics over all five reservoirs',
+            format='compact_csv_v2',
+            record_scope='one row per environment day; team metrics and per-reservoir action correction',
             files={str(seed):str(path.resolve()) for seed,path in daily_paths.items()},
             columns=list(STEP_METRIC_FIELDS),
             episode_step_index='one-based; restarts for each episode',
@@ -617,10 +412,10 @@ def run_parallel_experiment(data,physical,config,args):
             statistics='mean, linearly interpolated P95, and maximum of finite |delta level|; first step excluded',
             role='observational diagnostics only; no learning reward, observation, optimizer or physical constraint change'),
         config=config,physical_config=physical,
-        service_requirements=(data.service_requirements.metadata()
-                              if data.service_requirements is not None else None),
+        service_requirements=service_requirement_metadata(data),
         data_hashes=data.hashes,
         source_code_hashes={str(path.relative_to(ROOT)):hashlib.sha256(path.read_bytes()).hexdigest() for path in sources})
+    metadata['comparison_context']=comparison_context
     metadata['actor_architecture']=actor_architecture
     metadata['learning_objective']=learning_objective
     metadata['provenance']=new_run_provenance(metadata)
@@ -634,39 +429,6 @@ def run_parallel_experiment(data,physical,config,args):
     for path in output_paths:
         if path.exists():
             raise ValueError('Output file already exists: '+str(path))
-    if correctness_enabled:
-        metadata['correctness_diagnostics'] = dict(enabled=True,
-            output_directory=str(Path(correctness_dir).resolve()),
-            evidence_file='evidence.json',
-            physical_scope='one final-policy deterministic median training window per seed',
-            operation_scope='five complete calendar years from the selected median training-only window; deterministic final policy, leap days retained',
-            update_scope='all HAPPO updates; independent float64 prefix-likelihood checks',
-            storage_scope='all collected episode inventories, all periodic rounds including round zero, and optional held-out sequence',
-            reliability_scope='read-only Critic fit and fixed-scenario convergence evidence; no extra training or evaluation')
-    if credit_mode == 'counterfactual':
-        learning_objective.update(advantage_source='counterfactual_shared_team',
-            normalization='common_controllable_rms_without_centering')
-        metadata['counterfactual_credit'] = dict(enabled=True,
-            actor_estimator='one_step_counterfactual', critic_target='existing team GAE/discounted returns',
-            q_definition='exact current system reward + gamma * frozen denormalized V(next state); terminal continuation is zero',
-            advantage='selected Q minus old-policy probability-weighted Q over all own commands; other original commands fixed',
-            normalization='one common RMS over controllable actor rows; no centering',
-            batch_size=config['algo'].get('counterfactual_batch_size',4096),
-            files={str(seed):str(path.resolve()) for seed,path in credit_paths.items()},
-            role='model-assisted HAPPO variant; no monotonic-improvement or physical optimality claim')
-    if team_advantage:
-        metadata['learning_reward_architecture'].update(
-            actor_reward=learning_objective['reward_formula'],
-            critic='one centralized scalar value for the shared team return',
-            actor_advantages='one team-reward GAE normalized once over common rollout rows and shared by all five actors',
-            update_interpretation='sequential HAPPO clipped surrogates use one shared team advantage; '
-                'the global reward is counted once in the team reward')
-        metadata['trajectory_diagnostics']['advantages']='shared team reward/value channel 0; normalized once over common rollout rows; actor-entry HAPPO factor remains separate'
-        if credit_mode == 'counterfactual':
-            metadata['learning_reward_architecture'].update(
-                actor_advantages='actor-specific frozen one-step system-Q minus its old-policy counterfactual baseline; common RMS scaling',
-                update_interpretation='model-assisted HAPPO surrogate with actor-specific counterfactual credit and sequential likelihood factors')
-            metadata['trajectory_diagnostics']['advantages']='frozen one-step counterfactual raw/normalized actor credit; critic GAE fields remain separate'
     if verbose_console:
         print(json.dumps(metadata,indent=2,allow_nan=False),flush=True)
     if args.check_data_only:
@@ -674,10 +436,15 @@ def run_parallel_experiment(data,physical,config,args):
               'future trajectory feasibility is not certified. No workers or training started.',flush=True)
         return
     with ExitStack() as outputs:
+        correction_diagnostics = None
+        if action_stem is not None:
+            action_stem.parent.mkdir(parents=True, exist_ok=True)
+            correction_diagnostics = CorrectionDiagnostics(
+                outputs.enter_context(diag_daily.open('x', encoding='utf-8', newline='')),
+                outputs.enter_context(diag_summary.open('x', encoding='utf-8', newline='')))
         stream=None
         daily_writers={}
         trajectory_writers={}
-        credit_writers={}
         conflict_writers={seed:RampConflictWriter(files['ramp_conflicts_csv'], seed)
                           for seed,files in daily_change_paths_by_seed.items()}
         for writer in conflict_writers.values():
@@ -689,26 +456,22 @@ def run_parallel_experiment(data,physical,config,args):
                 path.open('x',encoding='utf-8',newline=''))) for seed,path in daily_paths.items()}
             trajectory_writers={seed:outputs.enter_context(TrajectoryDiagnosticsWriter(path))
                                 for seed,path in trajectory_paths.items()}
-            if credit_paths:
-                from harl.envs.cascade_reservoir.counterfactual_logging import CounterfactualCreditWriter
-                credit_writers={seed:outputs.enter_context(CounterfactualCreditWriter(path))
-                                for seed,path in credit_paths.items()}
         log_episode(metadata,stream,console=verbose_console)
         runners=[]
         for seed in config['experiment']['seeds']:
-            credit_options={'counterfactual_log':credit_writers[seed]} if seed in credit_writers else {}
-            if correctness_enabled:
-                credit_options['correctness_enabled'] = True
             runner=CascadeReservoirRunner(data,physical,config,seed,episode_log=stream,
-                                          step_log=daily_writers.get(seed),periodic_windows=periodic_windows,
+                                          step_log=daily_writers.get(seed),periodic_window=periodic_window,
                                           training_sampler=training_samplers[seed],
                                           trajectory_log=trajectory_writers.get(seed),
                                           checkpoint_dir=checkpoint_dirs.get(seed),
                                           ramp_conflict_log=conflict_writers.get(seed),
-                                          **credit_options)
+                                          correction_diagnostics=correction_diagnostics)
             runner.run_id=metadata['run_id']
             runner.run(episodes,interval)
             runners.append(runner)
+        if action_csv is not None:
+            write_distributions(action_csv, (runner.periodic_evaluation_history for runner in runners))
+            print('Saved evaluation action distributions '+str(action_csv.resolve()), flush=True)
         # Normalize any legacy learning rows that were produced before the run
         # identity was attached; training and optimization are already complete.
         for runner in runners:
@@ -717,28 +480,40 @@ def run_parallel_experiment(data,physical,config,args):
                     record['learning_rewards']['run_id'] = metadata['run_id']
         evaluations=[]
         daily_change_files={}
+        violation_recorders = []
         if not args.skip_final_evaluation:
             try:
                 for runner in runners:
-                    evaluations.extend(runner.final_evaluation())
+                    recorder = EcologicalViolationRecorder(runner.seed, data.service_requirements,
+                                                           record_normal=bool(ecological_paths))
+                    rows = runner.final_evaluation(transition_observer=recorder.capture)
+                    evaluations.extend(rows)
+                    shortfalls = rows[0]['service_shortfalls']['ecological_flow']
+                    recorder.print_summary(shortfalls['by_reservoir_active_days'])
+                    output = rows[0]['service_shortfalls']['guaranteed_output']
+                    for name, violation_days, rate, mwh in zip(rows[0]['reservoir_ids'], output['by_reservoir_days'],
+                            output['by_reservoir_violation_rate'], output['by_reservoir_deficit_energy_mwh']):
+                        frequency = 'inactive' if rate is None else format(rate, '.2%')
+                        print(f'{name} guaranteed output: {violation_days} violating days ({frequency}), {mwh:.3f} MWh deficit')
+                    navigation = rows[0]['service_shortfalls']['navigation_flow']
+                    for name, count_days, rate, volume in zip(rows[0]['reservoir_ids'], navigation['by_reservoir_days'],
+                            navigation['by_reservoir_violation_rate'], navigation['by_reservoir_deficit_volume_m3']):
+                        frequency = 'inactive' if rate is None else format(rate, '.2%')
+                        print(f'{name} navigation flow: {count_days} violating days ({frequency}), {volume:.3f} m3 deficit')
+                    violation_recorders.append(recorder)
             except InfeasibleCascade as exc:
-                if correctness_enabled:
-                    failure = dict(seed=runner.seed, reason=str(exc),
-                        progress=getattr(exc, 'evaluation_progress', {}))
-                    try:
-                        save_correctness_outputs(runners, metadata, evaluations, correctness_dir,
-                                                 args.plot_python, failure)
-                    except (OSError, ValueError, subprocess.CalledProcessError) as output_error:
-                        print('Correctness output failed after evaluation failure: '+str(output_error),
-                              file=sys.stderr)
                 if artifact_manifest_path is not None:
                     write_artifact_manifest(artifact_manifest_path, metadata['provenance'],
-                        [path for path in [args.episode_log, correctness_dir]
-                         if path is not None and Path(path).exists()])
+                        [path for path in [args.episode_log, *action_outputs] if path is not None and path.exists()])
                 raise
+        if ecological_paths:
+            violation_path, normal_path = ecological_paths
+            write_ecological_results(violation_path, normal_path, recorders=violation_recorders)
+            print('Ecological-flow violations saved to '+str(violation_path.resolve()), flush=True)
+            print('Normal ecological-flow records saved to '+str(normal_path.resolve()), flush=True)
         if daily_change_paths_by_seed:
             daily_change_files=save_daily_change_outputs(
-                runners, daily_change_paths_by_seed, args.plot_python, verbose_console)
+                runners, daily_change_paths_by_seed)
             print('Daily level/release change CSVs saved to '+
                   str(daily_change_directory.resolve()),flush=True)
         provenance=dict(metadata['provenance'],
@@ -747,8 +522,7 @@ def run_parallel_experiment(data,physical,config,args):
                                else str(artifact_manifest_path.resolve())),
             continuation_provenance='pre-run source, data and settings plus run_id; it is not a hash of the growing log or artifacts',
             completion_record='run_complete in the episode log when --episode-log is supplied',
-            artifact_manifest_integrity=('manifest.json beside evidence is initially verified by the renderer; '
-                                         'run_manifest.json is written after all outputs are final'))
+            artifact_manifest_integrity='manifest written after run outputs are final')
         result=dict(record_type='run_complete',run_id=metadata['run_id'],
             provenance=provenance,seeds=config['experiment']['seeds'],
             episode_horizon_days=days,parallel_environments=count,episodes_per_seed=episodes,
@@ -769,35 +543,35 @@ def run_parallel_experiment(data,physical,config,args):
                     else str(artifact_manifest_path.resolve())),
                 difference_rule='current minus previous in episode order; first daily difference is missing'))
         log_episode(result,stream,console=verbose_console)
-        correctness_output=None
-        if correctness_enabled:
-            correctness_output=save_correctness_outputs(
-                runners, metadata, evaluations, correctness_dir, args.plot_python, completion=result)
         payload=json.loads(json.dumps(dict(episode_horizon_days=days,gamma=config['algo']['gamma'],
             seeds=config['experiment']['seeds'],updates_per_seed=episodes//count,
-            periodic_evaluation=dict(windows=periodic_windows),
+            periodic_evaluation=dict(windows=[periodic_window]),
             histories=[runner.training_history for runner in runners],
             evaluation_histories=[runner.periodic_evaluation_history for runner in runners],
             final_evaluations=evaluations,
-            algorithm='happo',
+            algorithm=CascadeReservoirRunner.algorithm_name,comparison_context=comparison_context,
             actor_architecture=actor_architecture,learning_objective=learning_objective,
             run_id=metadata['run_id'],provenance=metadata['provenance'],
             daily_change_diagnostics=dict(enabled=bool(daily_change_files),
                 files=daily_change_files)),allow_nan=False))
-        if figures_only and not args.skip_final_evaluation:
-            # The automatic trajectory figure uses the first configured seed.
-            series = runners[0].final_evaluation_daily_series
-            payload['figure_trajectory'] = {name: series[name] for name in (
-                'seed', 'dates', 'levels_end', 'release', *LEVEL_BOUND_FIELDS)}
+        if figures_only and 'trajectories' in figure_paths:
+            daily_series = [runner.final_evaluation_daily_series for runner in runners]
+            payload['figure_trajectories'] = [
+                {name: series[name] for name in ('seed', 'dates', 'levels_end', 'release', *LEVEL_BOUND_FIELDS)}
+                for series in daily_series if series is not None]
         if figure_paths:
+            subprocess.run([args.plot_python, '-B', str(ROOT/'examples/plot_action_diagnostics.py'),
+                            '--summary', str(diag_summary), '--output-stem', str(action_stem)], check=True)
+            subprocess.run([args.plot_python, '-B', str(ROOT/'examples/plot_action_distribution.py'),
+                            '--csv', str(action_csv), '--output-stem', str(action_stem)], check=True)
             render_figures(payload,
                 args.plot_output if args.plot_output is not None else args.episode_log,
-                figure_paths, args.plot_python, verbose_console)
+                figure_paths, args.plot_python)
         if artifact_manifest_path is not None:
             generated=([args.episode_log] if args.episode_log is not None else []) + \
-                flatten_output_paths(daily_change_paths_by_seed)+list(figure_paths.values()) + \
-                list(trajectory_paths.values())+list(checkpoint_dirs.values())+list(credit_paths.values()) + \
-                ([correctness_dir] if correctness_output is not None else [])
+                list(daily_paths.values())+flatten_output_paths(daily_change_paths_by_seed) + \
+                list(figure_paths.values())+list(trajectory_paths.values())+list(checkpoint_dirs.values()) + \
+                ecological_paths+action_outputs
             write_artifact_manifest(artifact_manifest_path,metadata['provenance'],generated)
             if args.episode_log is not None:
                 verify_artifact_manifest(artifact_manifest_path)

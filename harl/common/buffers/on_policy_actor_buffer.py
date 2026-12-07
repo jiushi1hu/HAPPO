@@ -78,7 +78,7 @@ class OnPolicyActorBuffer:
 
         self.step = (self.step + 1) % self.episode_length
 
-    def feed_forward_generator_actor(self, advantages, actor_num_mini_batch):
+    def feed_forward_generator_actor(self, advantages, actor_num_mini_batch, *, transition_order=None):
         """Training data generator for actor that uses MLP network."""
 
         # get episode_length, n_rollout_threads, mini_batch_size
@@ -92,7 +92,9 @@ class OnPolicyActorBuffer:
         mini_batch_size = batch_size // actor_num_mini_batch
 
         # shuffle indices
-        rand = torch.randperm(batch_size).numpy()
+        rand = torch.randperm(batch_size).numpy() if transition_order is None else transition_order
+        if rand.shape != (batch_size,):
+            raise ValueError('Epoch order must cover every joint transition')
         sampler = [
             rand[i * mini_batch_size : (i + 1) * mini_batch_size]
             for i in range(actor_num_mini_batch)

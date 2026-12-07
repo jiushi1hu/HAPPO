@@ -126,7 +126,7 @@ def train_checkpoints(root, seeds, episodes, log=print):
     command = [sys.executable, str(TRAIN_SCRIPT), '--episodes', str(episodes),
                '--seeds', *[str(seed) for seed in seeds],
                '--episode-log', str(episode_log), '--save-checkpoints',
-               '--skip-final-evaluation', '--eval-interval', '1000', '--no-plot']
+               '--skip-final-evaluation', '--no-plot']
     log('Training missing seeds {} for {} episodes ({} updates per seed).'.format(
         list(seeds), episodes, episodes//TRAIN_ENVIRONMENTS))
     log('  '+' '.join(command))
@@ -463,7 +463,8 @@ def main(argv=None):
     if missing:
         print('Required checkpoints are missing for seeds '+str(missing)+'.')
         if not args.train_if_missing:
-            print('Create them with --save-checkpoints (examples/train_cascade.py), or rerun this command with '
+            print('Create them with --save-checkpoints (examples/train_cascade.py), '
+                  'or rerun this command with '
                   '--train-if-missing to train them here.')
             return 2
         train_checkpoints(root, missing, args.train_episodes)

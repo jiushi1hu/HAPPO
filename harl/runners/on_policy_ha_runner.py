@@ -1,6 +1,7 @@
 """Runner for on-policy HARL algorithms."""
 import numpy as np
 import torch
+from harl.common.advantages import advantage_mode, rollout_advantages, shared_value_advantages
 from harl.utils.trans_tools import _t2n
 from harl.runners.on_policy_base_runner import OnPolicyBaseRunner
 
@@ -30,6 +31,19 @@ def _correctness_distribution(actor, buffer):
 class OnPolicyHARunner(OnPolicyBaseRunner):
     """Runner for on-policy HA algorithms."""
 
+    def raw_actor_advantages(self):
+        if self.shared_v_per_a:
+            values = self.critic_buffer.value_preds
+            if self.value_normalizer is not None:
+                values = self.value_normalizer.denormalize(values)
+            return shared_value_advantages(self.actor_rewards, values, self.critic_buffer)
+        if self.value_normalizer is not None:
+            advantages = self.critic_buffer.returns[:-1] - self.value_normalizer.denormalize(
+                self.critic_buffer.value_preds[:-1])
+        else:
+            advantages = self.critic_buffer.returns[:-1] - self.critic_buffer.value_preds[:-1]
+        return advantages
+
     def train(self):
         """Train the model."""
         actor_train_infos = [None] * self.num_agents
@@ -44,41 +58,16 @@ class OnPolicyHARunner(OnPolicyBaseRunner):
             dtype=np.float32,
         )
 
-        # compute advantages
-        if self.value_normalizer is not None:
-            advantages = self.critic_buffer.returns[
-                :-1
-            ] - self.value_normalizer.denormalize(self.critic_buffer.value_preds[:-1])
-        else:
-            advantages = (
-                self.critic_buffer.returns[:-1] - self.critic_buffer.value_preds[:-1]
-            )
-
-        mode = getattr(self, 'credit_assignment', 'team_gae')
-        counterfactual = mode == 'counterfactual'
-        mixed = mode == 'mixed_gae'
-        if counterfactual or not mixed:
-            if advantages.shape[-1] != 1:
-                raise ValueError('team_gae and counterfactual HAPPO require one shared-team value channel')
-        elif advantages.shape[-1] != self.num_agents:
-            raise ValueError('mixed_gae HAPPO requires one mixed-return value channel per reservoir')
-
-        # team_gae normalizes one common team signal; mixed_gae normalizes each
-        # reservoir channel over the same rollout rows. Counterfactual credit is
-        # already frozen and normalized by its estimator.
-        if counterfactual:
-            credits = getattr(self, 'counterfactual_advantages', None)
-            expected = advantages.shape[:2]+(self.num_agents,)
-            if credits is None or credits.shape != expected or not np.isfinite(credits).all():
-                raise ValueError('Counterfactual HAPPO requires frozen finite credit for every actor and rollout row')
-        else:
-            advantages = ((advantages - advantages.mean(axis=(0, 1), keepdims=True)) /
-                          (advantages.std(axis=(0, 1), keepdims=True) + 1e-5))
+        advantages = rollout_advantages(self.raw_actor_advantages(), advantage_mode(self.algo_args['algo']), self.actor_buffer)
 
         if self.fixed_order:
             agent_order = list(range(self.num_agents))
         else:
             agent_order = list(torch.randperm(self.num_agents).numpy())
+        # Each sequential actor uses the same (time, environment) partition
+        # for a given epoch, while its prefix factor stays fixed during its turn.
+        joint_rows = factor.shape[0]*factor.shape[1]
+        epoch_orders = [torch.randperm(joint_rows).numpy() for _ in range(self.algo_args['algo']['ppo_epoch'])]
         correctness = getattr(self, 'correctness_enabled', False)
         if correctness:
             correctness_actors = []
@@ -112,26 +101,12 @@ class OnPolicyHARunner(OnPolicyBaseRunner):
                 .reshape(-1, *self.actor_buffer[agent_id].available_actions.shape[2:])
             )
 
-            # compute action log probs for the actor before update.
-            old_actions_logprob, _, _ = self.actor[agent_id].evaluate_actions(
-                self.actor_buffer[agent_id]
-                .obs[:-1]
-                .reshape(-1, *self.actor_buffer[agent_id].obs.shape[2:]),
-                self.actor_buffer[agent_id].actions.reshape(
-                    -1, *self.actor_buffer[agent_id].actions.shape[2:]
-                ),
-                available_actions,
-                self.actor_buffer[agent_id]
-                .active_masks[:-1]
-                .reshape(-1, *self.actor_buffer[agent_id].active_masks.shape[2:]),
-            )
-
             # update actor
-            train_options = {'advantages_normalized': True}
+            train_options = {'advantages_normalized': True, 'epoch_orders': epoch_orders}
             if getattr(self, 'diagnostics_enabled', False):
                 train_options['diagnostics'] = True
-            actor_advantages = (credits[...,agent_id:agent_id+1] if counterfactual else
-                                advantages[...,agent_id:agent_id+1] if mixed else advantages)
+            channel = self.actor_advantage_channels[agent_id]
+            actor_advantages = advantages[..., channel:channel+1]
             # Only the sequential likelihood factor and each actor's control
             # mask differ; the frozen normalized advantage is consumed unchanged.
             actor_train_info = self.actor[agent_id].train(
@@ -155,6 +130,8 @@ class OnPolicyHARunner(OnPolicyBaseRunner):
             )
 
             # update factor for next agent
+            old_actions_logprob = torch.as_tensor(self.actor_buffer[agent_id].action_log_probs,
+                                                 device=new_actions_logprob.device).reshape_as(new_actions_logprob)
             completed_ratio = _t2n(
                 getattr(torch, self.action_aggregation)(
                     torch.exp(new_actions_logprob - old_actions_logprob), dim=-1
@@ -164,7 +141,7 @@ class OnPolicyHARunner(OnPolicyBaseRunner):
                     1,
                 )
             )
-            if self.algo_args["algo"].get("mask_inactive_factors", False):
+            if self.algo_args["algo"].get("mask_inactive_factors", True):
                 completed_ratio = np.where(
                     self.actor_buffer[agent_id].active_masks[:-1] > 0,
                     completed_ratio, 1.0,
@@ -205,6 +182,9 @@ class OnPolicyHARunner(OnPolicyBaseRunner):
             factor = factor * completed_ratio
             if not np.isfinite(factor).all():
                 raise FloatingPointError("Non-finite accumulated HAPPO factor")
+            actor_train_info["update_position"] = position + 1
+            actor_train_info["prefix_factor_min"] = float(self.actor_buffer[agent_id].factor.min())
+            actor_train_info["prefix_factor_max"] = float(self.actor_buffer[agent_id].factor.max())
             actor_train_info["factor_max"] = float(factor.max())
             actor_train_info["factor_min"] = float(factor.min())
             actor_train_infos[agent_id] = actor_train_info

@@ -144,8 +144,7 @@ class DailyDispatchWriter:
                          'realized_legacy_team_reward_to_go', 'critic_reward_layout',
                          'value_channel', 'value_basis', 'learning_reward',
                          'realized_learning_reward_to_go', 'replay_gae_target', 'replay_gae_advantage',
-                         'shared_team_value', 'next_shared_team_value', 'shared_team_td_residual',
-                         'realized_shared_team_reward_to_go'):
+                         'realized_system_reward_to_go'):
                 row[name] = replay[name]
             row['discount_weight'] = float(self.policy.gamma**(replay['episode_step']-1))
             row['discounted_mixed_reward'] = row['discount_weight']*row['mixed_reward']

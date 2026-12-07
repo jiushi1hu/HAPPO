@@ -10,7 +10,9 @@ IDS = ("WDD", "BHT", "XLD", "XJB", "THR")
 HEAD_MODELS = ("fixed", "storage_sensitivity")
 HEAD_SENSITIVITY_FILE = "reservoir_head_sensitivity.csv"
 SERVICE_REQUIREMENTS_FILE = "reservoir_service_requirements.csv"
-DAILY_LEVEL_LIMITS_FILE = "five_reservoir_happo_input_bounds_1965_2024.csv"
+NAVIGATION_FLOW_FILE = "navigation-flow.csv"
+GUARANTEED_OUTPUT_FILE = "guaranteed-output.csv"
+DAILY_LEVEL_LIMITS_FILE = "five_reservoir_daily_level_bounds_1965_2024.csv"
 FLOW_COLUMNS = ("WDD_external_inflow_m3s",) + tuple(
     name + "_interval_inflow_m3s" for name in IDS[1:]
 )
@@ -35,44 +37,120 @@ def validate_service_scale(value, name):
     return scale
 
 
-def resolve_year_split(experiment):
-    """Partition all 60 source years into 55 training and five evaluation years.
 
-    The training years are the complete complement of the evaluation years.
-    Optional explicit training years must describe that same full complement;
-    partial training subsets cannot silently change the production experiment.
-    Evaluation order is retained for the representative five-year sequence.
-    """
+def resolve_year_split(experiment):
+    """Partition 60 source years into training, validation and test sets."""
+
     available = set(range(1965, 2025))
 
     def years(key, default):
         values = experiment.get(key, default)
+
         if not isinstance(values, (list, tuple)) or not values:
-            raise ValueError(key + ' must be a nonempty list of integer years')
-        if any(isinstance(y, (bool, np.bool_)) or not isinstance(y, (int, np.integer)) for y in values):
+            raise ValueError(
+                key + ' must be a nonempty list of integer years'
+            )
+
+        if any(
+            isinstance(y, (bool, np.bool_))
+            or not isinstance(y, (int, np.integer))
+            for y in values
+        ):
             raise ValueError(key + ' must contain integer years')
+
         values = tuple(int(y) for y in values)
+
         if len(set(values)) != len(values):
             raise ValueError(key + ' must contain unique years')
+
         if not set(values) <= available:
             raise ValueError(key + ' must lie within 1965--2024')
+
         return values
 
-    evaluation = years('evaluation_years', DEFAULT_EVALUATION_YEARS)
+    # 1. Final test years: Figure 7
+    evaluation = years(
+        'evaluation_years',
+        DEFAULT_EVALUATION_YEARS
+    )
+
     if len(evaluation) != 5:
-        raise ValueError('evaluation_years must contain exactly five years')
-    training = tuple(sorted(available - set(evaluation)))
-    if experiment.get('training_years') is not None and set(years('training_years', ())) != set(training):
-        raise ValueError('training_years must contain all 55 years outside evaluation_years')
+        raise ValueError(
+            'evaluation_years must contain exactly five years'
+        )
+
+    # 2. Validation years: Figure 6
+    validation = years('validation_years', ())
+
+    if len(validation) != 5:
+        raise ValueError(
+            'validation_years must contain exactly five years'
+        )
+
+    # Require chronological, consecutive validation years
+    if validation != tuple(
+        range(validation[0], validation[0] + 5)
+    ):
+        raise ValueError(
+            'Validation years must be consecutive and chronological'
+        )
+
+    # 3. Validation and test sets must be disjoint
+    if set(validation) & set(evaluation):
+        raise ValueError(
+            'Validation and test years must not overlap'
+        )
+
+    # 4. Remaining 50 years are training years
+    training = tuple(sorted(
+        available - set(validation) - set(evaluation)
+    ))
+
+    if len(training) != 50:
+        raise ValueError(
+            'Training set must contain exactly 50 years'
+        )
+
+    # Validate explicitly specified training years
+    if experiment.get('training_years') is not None:
+        specified = set(years('training_years', ()))
+
+        if specified != set(training):
+            raise ValueError(
+                'training_years must contain all 50 years '
+                'outside validation and test sets'
+            )
+
+    # Retain the original typical-year labels
     labels = experiment.get('evaluation_labels')
+
     if labels is None:
-        labels = (DEFAULT_EVALUATION_LABELS if evaluation == DEFAULT_EVALUATION_YEARS else
-                  tuple('evaluation_'+str(y) for y in evaluation))
-    if (not isinstance(labels, (list, tuple)) or len(labels) != len(evaluation) or
-            any(not isinstance(label, str) or not label.strip() for label in labels) or
-            len(set(labels)) != len(labels)):
-        raise ValueError('Require one unique nonempty evaluation label per evaluation year')
-    return dict(training_years=training, evaluation_years=evaluation, evaluation_labels=tuple(labels))
+        labels = (
+            DEFAULT_EVALUATION_LABELS
+            if evaluation == DEFAULT_EVALUATION_YEARS
+            else tuple('evaluation_' + str(y)
+                       for y in evaluation)
+        )
+
+    if (
+        not isinstance(labels, (list, tuple))
+        or len(labels) != len(evaluation)
+        or any(
+            not isinstance(label, str) or not label.strip()
+            for label in labels
+        )
+        or len(set(labels)) != len(labels)
+    ):
+        raise ValueError(
+            'Require one unique nonempty evaluation label per year'
+        )
+
+    return dict(
+        training_years=training,
+        validation_years=validation,
+        evaluation_years=evaluation,
+        evaluation_labels=tuple(labels)
+    )
 
 
 def read_csv(path):
@@ -81,6 +159,66 @@ def read_csv(path):
     if not rows:
         raise ValueError("Empty input: " + str(path))
     return rows
+
+
+def load_guaranteed_output(path):
+    return _load_thresholds(path, "reservoir_id", "guaranteed_output_MW")
+
+
+def _load_thresholds(path, id_column, value_column):
+    """Return validated source magnitudes in cascade order, without unit conversion."""
+    records = {}
+    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        headers = reader.fieldnames or []
+        if len(headers) != len(set(headers)) or not {id_column, value_column} <= set(headers):
+            raise ValueError(f"{path}: missing or duplicate columns for {value_column}")
+        for row in reader:
+            name = (row[id_column] or "").strip()
+            if name not in IDS or name in records:
+                raise ValueError("Unknown or duplicate threshold reservoir: " + name)
+            try:
+                value = float(row[value_column])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Invalid service threshold for " + name) from exc
+            if not np.isfinite(value) or value < 0:
+                raise ValueError("Service threshold must be finite and nonnegative for " + name)
+            records[name] = value
+    if set(records) != set(IDS):
+        raise ValueError("Service input requires exactly one threshold per reservoir")
+    values = np.array([records[name] for name in IDS], dtype=np.float64)
+    values.setflags(write=False)
+    return values
+
+
+def is_dispatch_day(day):
+    return (day.month, day.day) != (2, 29)
+
+
+def next_dispatch_day(day):
+    following = day + timedelta(days=1)
+    return following if is_dispatch_day(following) else following + timedelta(days=1)
+
+
+def load_release_bounds(path, dates):
+    columns = [r+'_'+k+'_m3s' for r in IDS for k in ('Qmin', 'Qmax')]
+    by_date = {}
+    with path.open(encoding='utf-8-sig', newline='') as stream:
+        reader = csv.DictReader(stream)
+        if sorted(reader.fieldnames or []) != sorted(['date', *columns]):
+            raise ValueError('Invalid daily release mapping columns')
+        for row in reader:
+            day = datetime.strptime(row['date'].strip(), '%Y-%m-%d').date()
+            if not is_dispatch_day(day):
+                continue
+            bounds = np.asarray([float(row[c]) for c in columns]).reshape(5, 2)
+            if (day in by_date or not np.isfinite(bounds).all() or
+                    (bounds[:, 1] <= bounds[:, 0]).any() or (bounds[:, 0] < 0).any()):
+                raise ValueError(f'Invalid or duplicate release mapping bounds on {day}')
+            by_date[day] = bounds
+    if set(by_date) != set(dates):
+        raise ValueError('Release mapping dates must match the forcing calendar')
+    return np.stack([by_date[day] for day in dates])
 
 
 def load_inflow_forecast(path, dates):
@@ -105,6 +243,8 @@ def load_inflow_forecast(path, dates):
                 raise ValueError('Missing inflow forecast value at row '+str(reader.line_num))
             try:
                 day = datetime.strptime(row['date'].strip(), '%Y-%m-%d').date()
+                if not is_dispatch_day(day):
+                    continue
                 forecast = np.asarray([float(row[column]) for column in FORECAST_COLUMNS])
             except (ValueError, TypeError, OverflowError) as exc:
                 raise ValueError('Invalid inflow forecast at row '+str(reader.line_num)) from exc
@@ -138,17 +278,19 @@ class CascadeData:
         if tuple(config["reservoir_ids"]) != IDS:
             raise ValueError("Reservoir order must be WDD/BHT/XLD/XJB/THR")
         rels = ["daily_incremental_inflows_1965_2024.csv", "initial_storage_1965_2024.csv",
-                "reservoir_stage_storage.csv", "reservoir_parameters.csv"]
+                "reservoir_stage_storage.csv", "reservoir_parameters.csv", GUARANTEED_OUTPUT_FILE, NAVIGATION_FLOW_FILE]
         self.hashes = {r: hashlib.sha256((self.root / r).read_bytes()).hexdigest() for r in rels}
         flows = read_csv(self.root / rels[0])
-        self.dates = tuple(datetime.strptime(r["date"].strip(), "%Y-%m-%d").date() for r in flows)
-        if any(b - a != timedelta(days=1) for a, b in zip(self.dates, self.dates[1:])):
-            raise ValueError("Inflow dates must be unique, increasing and consecutive")
+        dated = [(datetime.strptime(r["date"].strip(), "%Y-%m-%d").date(), r) for r in flows]
+        self.dates = tuple(day for day, _ in dated if is_dispatch_day(day))
+        flows = [row for day, row in dated if is_dispatch_day(day)]
+        if any(b != next_dispatch_day(a) for a, b in zip(self.dates, self.dates[1:])):
+            raise ValueError("Inflow dates must be consecutive on the 365-day dispatch calendar")
         self.external = np.array([[float(r[c]) for c in FLOW_COLUMNS] for r in flows], dtype=np.float64)
         if not np.isfinite(self.external).all() or (self.external < 0).any():
             raise ValueError("Inflow must be finite and nonnegative")
         expected = (datetime(1965, 1, 1).date(), datetime(2024, 12, 31).date())
-        if (self.dates[0], self.dates[-1]) != expected or len(self.dates) != (expected[1] - expected[0]).days + 1:
+        if len(self.dates) != 60*365 or (self.dates[0], self.dates[-1]) != expected:
             raise ValueError("Require complete daily inflows for 1965 through 2024")
         self.start_year, self.end_year = 1965, 2024
         self.years = np.array([d.year for d in self.dates])
@@ -157,7 +299,14 @@ class CascadeData:
         train_flow = self.external[self.train_mask]
         self.flow_mean = train_flow.mean(axis=0)
         self.flow_std = np.maximum(train_flow.std(axis=0), 1.0)
+        bounds_file = self.root/'five_everyday_limit.csv'
+        self.release_bounds = load_release_bounds(bounds_file, self.dates)
+        self.hashes[bounds_file.name] = hashlib.sha256(bounds_file.read_bytes()).hexdigest()
         self.inflow_forecast = load_inflow_forecast(self.root / INFLOW_FORECAST_FILE, self.dates)
+        training_forecasts = self.inflow_forecast[self.train_mask]
+        self.forecast_mean = training_forecasts.mean(axis=0)
+        forecast_std = training_forecasts.std(axis=0)
+        self.forecast_std = np.where(forecast_std > 0., forecast_std, 1.)
         self.hashes[INFLOW_FORECAST_FILE] = hashlib.sha256(
             (self.root / INFLOW_FORECAST_FILE).read_bytes()).hexdigest()
         initial = read_csv(self.root / rels[1])
@@ -184,6 +333,12 @@ class CascadeData:
             i, records[i]["installed_capacity_mw"])) for i in IDS])
         self.turbine_cap = np.array([float(records[i]["max_turbine_flow_m3s"]) for i in IDS])
         self.release_cap = np.array([float(records[i]["max_total_release_m3s"]) for i in IDS])
+        # Available inflow includes yesterday's upstream release. Its reference
+        # uses a known capacity, never a policy rollout or held-out observation.
+        self.inflow_reference = np.maximum(1., train_flow.max(axis=0) + np.r_[0., self.release_cap[:-1]])
+        self.forecast_reference = np.maximum(1., training_forecasts.max(axis=0))
+        self.inflow_reference.setflags(write=False)
+        self.forecast_reference.setflags(write=False)
         self.head = np.array([float(records[i]["typical_net_head_m"]) for i in IDS])
         self.anchors = {}
         anchor_rows = read_csv(self.root / rels[2])
@@ -213,6 +368,12 @@ class CascadeData:
         for year, storage in self.initial_storage_by_year.items():
             if not np.isfinite(storage).all() or ((storage < self.vmin) | (storage > self.vmax)).any():
                 raise ValueError("Initial storage outside operating bounds in year " + str(year))
+        self.navigation_flow_m3s = _load_thresholds(self.root / NAVIGATION_FLOW_FILE, "reservoir_idx", "navigation_flow_m3s")
+        if (self.navigation_flow_m3s > self.release_cap).any():
+            raise ValueError("Navigation threshold exceeds total release capacity")
+        self.guaranteed_output_mw = load_guaranteed_output(self.root / GUARANTEED_OUTPUT_FILE)
+        if (self.guaranteed_output_mw > self.power_cap).any():
+            raise ValueError("Guaranteed output exceeds installed capacity")
         self.head_sensitivity = None
         if self.head_model == "storage_sensitivity":
             self._load_head_sensitivity(config)
@@ -372,6 +533,8 @@ class ServiceRequirementsData:
             values.setflags(write=False)
             setattr(self, 'base_' + field, base)
             setattr(self, field, values)
+        self.navigation_flow_m3s = data.navigation_flow_m3s
+        self.guaranteed_output_mw = data.guaranteed_output_mw
         self.paper_reservoir_ids = tuple(records[name]["paper_reservoir_id"] for name in IDS)
         self.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -379,6 +542,9 @@ class ServiceRequirementsData:
         """Return JSON-compatible values and the input hash without exposing arrays."""
         return dict(file=SERVICE_REQUIREMENTS_FILE, sha256=self.sha256,
                     reservoir_ids=list(IDS), paper_reservoir_ids=list(self.paper_reservoir_ids),
+                    navigation_flow_file=NAVIGATION_FLOW_FILE, navigation_flow_m3s=self.navigation_flow_m3s.tolist(),
+                    guaranteed_output_file=GUARANTEED_OUTPUT_FILE,
+                    guaranteed_output_mw=self.guaranteed_output_mw.tolist(),
                     ecological_flow_m3s=self.ecological_flow_m3s.tolist(),
                     base_ecological_flow_m3s=self.base_ecological_flow_m3s.tolist(),
                     threshold_scales=dict(self.threshold_scales),
@@ -417,6 +583,8 @@ class DailyLevelLimitsData:
                 if None in row or any(row.get(key) is None or not row[key].strip() for key in fields):
                     raise ValueError("Missing daily level-limit value at row " + str(reader.line_num))
                 stamp, name = row["action_date"].strip(), row["reservoir_id"].strip()
+                if not is_dispatch_day(datetime.strptime(stamp, "%Y-%m-%d").date()):
+                    continue
                 if stamp not in day_index or name not in reservoir_index:
                     raise ValueError("Unknown daily level-limit date/reservoir: " + stamp + " " + name)
                 t, j = day_index[stamp], reservoir_index[name]

@@ -1,13 +1,12 @@
 """Compact, observational rollout covering five complete source calendar years.
 
-The fixed 1,825-day evaluator retains leap days and can stop before the fifth
-December 31. This separate final-policy rollout supplies the calendar-complete
-operation plot without changing collection horizons or evaluator statistics.
+Each source year contributes 365 dispatch dates.
 """
 from datetime import date, timedelta
 
 import numpy as np
 
+from harl.envs.cascade_reservoir.data_loader import is_dispatch_day
 from harl.envs.cascade_reservoir.evaluation import evaluate_policy
 from harl.envs.cascade_reservoir.periodic_evaluation import _preserve_training_state
 from harl.envs.cascade_reservoir.reservoir_physics import InfeasibleCascade
@@ -27,7 +26,8 @@ def _calendar_dates(data, years):
         first, stop = data.indices(year, year)
         source = tuple(data.dates[first:stop])
         start, end = date(year, 1, 1), date(year, 12, 31)
-        expected = tuple(start+timedelta(days=i) for i in range((end-start).days+1))
+        calendar = (start+timedelta(days=i) for i in range((end-start).days+1))
+        expected = tuple(day for day in calendar if is_dispatch_day(day))
         if source != expected:
             raise ValueError('The operation plot requires complete Jan-1 to Dec-31 source years')
         days.extend(source)
@@ -49,7 +49,7 @@ def capture_operation_trajectory(actors, data, physical_config, *, seed, episode
         scenario_id=scenario['window_id']+'_calendar5y',
         source_scenario_id=scenario['window_id'], deterministic=True,
         status='unavailable', steps=0, expected_steps=0, series=series,
-        calendar_policy='five complete source calendar years; leap days retained',
+        calendar_policy='five complete source calendar years; February 29 omitted',
         level_timestamp='levels_end is the end-of-day level after the dated daily action',
         physical={})
     try:

@@ -46,6 +46,9 @@ def _std(values):
 
 def summarise_mode(rows):
     """Reduce one arm's JSONL log to comparable aggregates."""
+    configurations = _records(rows, 'run_configuration')
+    if len(configurations) != 1 or configurations[0].get('algorithm') != 'happo':
+        raise ValueError('An ablation arm requires one HAPPO run configuration')
     updates = _records(rows, 'training_update')
     episodes = _records(rows, 'training_episode')
     complete = _records(rows, 'run_complete')
@@ -63,8 +66,7 @@ def summarise_mode(rows):
     for row in updates:
         by_seed.setdefault(int(row['seed']), []).append(row.get('episode_reward_mean'))
 
-    # The logged training return is the legacy team metric. The learning
-    # objective is the system reward, kept in each episode record.
+    # Respect the learning objective recorded by the run.
     episodes_by_seed = {}
     for row in episodes:
         episodes_by_seed.setdefault(int(row['seed']), []).append(row)
@@ -75,8 +77,9 @@ def summarise_mode(rows):
             (int(row['update'])-1)*row.get('parallel_envs', 1):
             int(row['update'])*row.get('parallel_envs', 1)]
         learning_curve.append(dict(update=int(row['update']), seed=seed,
-            learning_return=_mean([item.get('learning_rewards', {}).get(
-                'episode_system_reward') for item in window]),
+            learning_return=_mean([item['learning_rewards']['episode_system_reward']
+                if item.get('critic_reward_layout') == 'system_reward' else
+                _mean(item['learning_rewards']['episode_mixed_rewards']) for item in window]),
             generation_TWh=row.get('episode_generation_TWh_mean')))
     learning_by_seed = {}
     for row in learning_curve:
@@ -228,7 +231,7 @@ def main(argv=None):
 
     for mode in MODES:
         validate_feasibility_mode(mode)
-    logs = {mode: args.output/('episodes_'+mode+'.jsonl') for mode in MODES}
+    logs = {mode: args.output/mode/('episodes_'+mode+'.jsonl') for mode in MODES}
     failures = {}
     if not args.skip_training:
         for path in logs.values():
@@ -242,7 +245,6 @@ def main(argv=None):
                     '--parallel-envs', str(args.parallel_envs),
                     '--seeds', *map(str, args.seeds),
                     '--feasibility-mode', mode,
-                    '--eval-interval', '5',
                     '--log-interval', '5',
                     '--no-plot',
                     '--episode-log', str(logs[mode]),

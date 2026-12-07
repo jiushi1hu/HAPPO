@@ -50,20 +50,26 @@ def system_rewards_from_dispatch(operation_reward, dispatch):
     capacity = _finite_array(operation_reward.power_cap, (5,), 'installed capacity')
     if (capacity <= 0.).any():
         raise ValueError('Installed capacities must be positive')
-    local = power/capacity
+    local = power/capacity + dispatch['correction_penalty']
+    global_reward = power.sum(axis=1)/capacity.sum()
     settings = operation_reward.settings
     if settings['enabled']:
         if getattr(operation_reward, 'requirements', None) is None:
             raise ValueError('Counterfactual service penalties require loaded requirements')
-        for term, actual in (('ecological_flow', release),):
+        for term, actual in (('ecological_flow', release), ('guaranteed_output', power),
+                             ('navigation_flow', release)):
             threshold = _finite_array(operation_reward.thresholds[term], (5,), term+' threshold')
             if (threshold < 0.).any():
                 raise ValueError('Service thresholds must be nonnegative')
             shortfall = np.maximum(threshold-actual, 0.)
             shortfall = np.where(shortfall > 1e-10*np.maximum(threshold, 1.), shortfall, 0.)
             relative = np.divide(shortfall, threshold, out=np.zeros_like(shortfall), where=threshold > 0.)
-            local = local-settings[term+'_weight']*relative
-    result = .5*local.sum(axis=1)+.5*power.sum(axis=1)/capacity.sum()
+            cost = settings[term+'_weight']*relative
+            if term == 'navigation_flow':
+                global_reward -= cost.sum(axis=1)
+            else:
+                local -= cost
+    result = .5*local.sum(axis=1)+.5*global_reward
     if not np.isfinite(result).all():
         raise FloatingPointError('Non-finite counterfactual shared-system rewards')
     return result
@@ -131,9 +137,8 @@ def compute_counterfactual_credit(physics, operation_reward, critic, value_norma
     if ((actions != np.floor(actions)) | (actions < 0) | (actions >= bins)).any():
         raise ValueError('Counterfactual context actions must be original integer command indices')
     actions = actions.astype(np.int64)
-    controls = _finite_array(context.get('controls', np.ones(shape)), shape, 'controls')
-    if not np.isin(controls, (0., 1.)).all():
-        raise ValueError('Counterfactual controls must be binary')
+    # Sampled commands affect reward even when their physical releases coincide.
+    controls = np.ones(shape, dtype=bool)
     states = np.asarray(next_states)
     state_size = critic_state_size()
     if (states.ndim != 3 or states.shape[:2] != (time, lanes) or states.shape[-1] != state_size
@@ -181,13 +186,14 @@ def compute_counterfactual_credit(physics, operation_reward, critic, value_norma
         normalized = actions[row].astype(np.float64)/(bins-1)
         normalized[np.arange(len(indices)), actor] = command/(bins-1)
         dispatch = batched_transition(physics, values['storage_start'][row], values['external'][row],
-            normalized, values['storage_lower'][row], values['storage_upper'][row])
+            normalized, values['storage_lower'][row], values['storage_upper'][row],
+            release_bounds=observation.release_bounds[next_indices.reshape(-1)[row]-1])
         q = system_rewards_from_dispatch(operation_reward, dispatch)
         continuing = masks[row] > 0.
         if gamma > 0. and continuing.any():
             candidate = actor_observations_from_components(observation, observation.daily_level_limits,
                 dispatch['storage_end'][continuing], dispatch['release'][continuing],
-                normalized[continuing], dispatch['actions'][continuing],
+                normalized[continuing], dispatch['realized_action'][continuing],
                 dispatch['power'][continuing], dispatch['turbine'][continuing],
                 next_indices.reshape(-1)[row[continuing]]).reshape(-1, state_size)
             prediction = predict(candidate)

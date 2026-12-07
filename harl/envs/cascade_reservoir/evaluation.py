@@ -24,7 +24,7 @@ STANDARDIZED_EVALUATION_FIELDS = (
 def standardized_evaluation_metrics(*, system_return, generation_TWh, violation_count,
         active_reservoir_days, ecological_deficit_volume_m3, storage_change_m3,
         final_level_m, forced_actor_rate=None, infeasible_interval_rate=None):
-    """Return the standardized HAPPO evaluation metrics.
+    """Return the HAPPO evaluation metric block.
 
     These are policy-performance measurements, not learning rewards. Ecological
     performance is the fraction of active reservoir-days with a positive flow
@@ -78,12 +78,17 @@ def episode_constraint_status(*, completed, physical_feasible, service_shortfall
         measured = service_shortfalls.get('ecological_flow')
         if isinstance(measured, dict) and measured.get('active_reservoir_days', 0) > 0:
             ecology = measured['reservoir_day_count'] == 0
+    navigation = (service_shortfalls or {}).get('navigation_flow', {})
+    navigation_compliant = (navigation['reservoir_day_count'] == 0
+                            if completed and navigation.get('active_reservoir_days') else None)
+    output = (service_shortfalls or {}).get('guaranteed_output', {})
+    output_compliant = (output['reservoir_day_count'] == 0 if completed and output.get('active_reservoir_days') else None)
     required = False if not completed or physical_feasible is False else (
         None if physical_feasible is None else True)
     return dict(completed=bool(completed), physical_feasible=physical_feasible,
-        ecological_compliant=ecology, required_constraints_met=required,
+        ecological_compliant=ecology, guaranteed_output_compliant=output_compliant, navigation_flow_compliant=navigation_compliant, required_constraints_met=required,
         feasible=physical_feasible, feasible_definition='physical-only alias of physical_feasible',
-        constraint_status_definition='required constraints: completed physical operation; ecological flow remains a soft service objective')
+        constraint_status_definition='required constraints: completed physical operation; ecological flow, navigation flow and guaranteed output are soft service objectives')
 
 
 class DailyLimitMetrics:
@@ -135,6 +140,8 @@ def _attach_evaluation_progress(error, env, rewards, energy):
             system_evaluator_return=totals['episode_system_reward'],
             global_evaluator_return=totals['episode_global_reward'],
             generation_MWh=float(energy), generation_TWh=float(energy/1e6),
+            navigation_flow_penalty=totals['episode_penalty_navigation_flow'],
+            guaranteed_output_penalty=totals['episode_penalty_guaranteed_output'],
             ecological_flow_penalty=totals['episode_penalty_ecological_flow']))
     error.evaluation_progress.update(storage_change_summary(env.initial_storage, env.storage))
     error.evaluation_progress['conflicts'] = [dict(value)
@@ -145,7 +152,7 @@ def _attach_evaluation_progress(error, env, rewards, energy):
 def evaluate_policy(actors, data, physical_config, seed, episode, training_steps, *,
                     gamma, source_years, episode_days=DEFAULT_EPISODE_DAYS,
                     deterministic=True, diagnostics=False, step_log=None,
-                    transition_observer=None):
+                    transition_observer=None, action_observer=None, correction_diagnostics=None):
     """Evaluate one complete multi-year sequence without collecting training samples.
 
     Evaluation years are used only after training. A training-only diagnostic
@@ -162,19 +169,37 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
         raise ValueError('Evaluation actors must use one common discrete action grid')
     env = episode_environment(data, physical_config, source_years, episode_days, bins)
     used_years = list(dict.fromkeys(day.year for day in env.data.dates[env.start:env.stop]))
-    if set(used_years).issubset(data.evaluation_years):
-        phase = 'evaluation'
-    elif set(used_years).issubset(data.training_years):
-        phase = 'training_evaluation'
+    used_year_set = set(used_years)
+
+    if used_year_set.issubset(data.evaluation_years):
+
+       # Final held-out test: Figure 7
+       phase = 'evaluation'
+
+    elif used_year_set.issubset(data.validation_years):
+
+        # Independent validation: Figure 6
+        phase = 'validation_evaluation'
+
+    elif used_year_set.issubset(data.training_years):
+
+         # Optional diagnostic evaluation on training data
+         phase = 'training_evaluation'
+
     else:
-        raise ValueError('An evaluation episode cannot mix training and evaluation years')
+
+         raise ValueError(
+        'An evaluation episode cannot mix '
+        'training, validation and test years'
+         )
     initial = env.storage.copy()
     limit_metrics = DailyLimitMetrics(env)
     reward_metrics = EpisodeRewardMetrics(gamma)
     feasibility = FeasibilityRecorder(env.physics.feasibility_mode)
     energy, spill, residual = 0., 0., 0.
+    annual_metrics = []
     energy_by_reservoir, spill_by_reservoir = np.zeros(5), np.zeros(5)
-    action_sum, mapped_sum, active_count = np.zeros(5), np.zeros(5), np.zeros(5)
+    action_sum, active_count = np.zeros(5), np.zeros(5)
     head_sum, head_min, head_max = np.zeros(5), np.full(5, np.inf), np.full(5, -np.inf)
     for actor in actors:
         actor.prep_rollout()
@@ -182,12 +207,16 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
         obs = env.actor_observations()
         actions = [float(actor.act(obs[i:i+1], deterministic=deterministic).item())
                    for i, actor in enumerate(actors)]
+        if action_observer is not None:
+            action_observer(actions)
         try:
             env.step(np.asarray(actions))
         except InfeasibleCascade as exc:
             _attach_evaluation_progress(exc, env, reward_metrics, energy)
             raise
         row = env.last_transition
+        if correction_diagnostics is not None:
+            correction_diagnostics.observe(env, env.index-1, obs, row, seed, episode)
         if transition_observer is not None:
             transition_observer(row)
         if step_log is not None:
@@ -195,6 +224,24 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
                 episode_step=env.index-env.start, phase=phase,
                 training_steps=training_steps), step_log)
         reward_metrics.update(row)
+        day = env.data.dates[env.index-1]
+        if env.index-1 == env.start or day.year != env.data.dates[env.index-2].year:
+            annual_rewards = EpisodeRewardMetrics(1.)
+            annual_start = row['storage_start']
+            annual_energy = np.zeros(len(IDS))
+            annual_spill = 0.
+        annual_rewards.update(row)
+        annual_energy += row['energy']
+        annual_spill += float(row['spill'].sum()*env.physics.dt)
+        if env.index == env.stop or env.data.dates[env.index].year != day.year:
+            annual_metrics.append(dict(source_year=day.year, days=annual_rewards.steps,
+                undiscounted_system_return=annual_rewards.system_reward,
+                undiscounted_mixed_returns=annual_rewards.mixed_rewards.tolist(),
+                generation_TWh=float(annual_energy.sum()/1e6),
+                generation_by_reservoir_TWh=(annual_energy/1e6).tolist(), spill_m3=annual_spill,
+                service_shortfalls=annual_rewards.shortfall_summary(),
+                action_violation_rate=float(annual_rewards.action_violations.sum())/(len(IDS)*annual_rewards.steps),
+                **storage_change_summary(annual_start, row['storage_end'])))
         feasibility.capture(row)
         energy += float(row['energy'].sum())
         spill += float(row['spill'].sum()*env.physics.dt)
@@ -204,7 +251,6 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
             energy_by_reservoir += row['energy']
             spill_by_reservoir += row['spill']*env.physics.dt
             action_sum += row['normalized_actions']*row['controls']
-            mapped_sum += row['normalized_actions']**2*row['controls']
             active_count += row['controls']
             head_sum += row['net_head_m']
             head_min = np.minimum(head_min, row['net_head_m'])
@@ -214,12 +260,12 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
         episode_horizon_days=env.stop-env.start,
         start_date=env.data.dates[env.start].isoformat(),
         end_date=env.data.dates[env.stop-1].isoformat(),
-        source_sequence='ordered source years; storage carries across every boundary; leap days retained',
+        source_sequence='ordered 365-step source years; storage carries across every boundary; February 29 omitted',
         energy_MWh=energy, energy_TWh=energy/1e6, spill_volume_m3=spill,
         max_balance_residual_m3=residual, head_model=env.physics.head_model,
         head_data_status=env.physics.head_data_status,
         **storage_change_summary(initial, env.storage),
-        **env.observation_metadata())
+        **env.observation_metadata(), **env.observation_clipping_log())
     for i, name in enumerate(IDS):
         result[name+'_start_m3'] = float(initial[i])
         result[name+'_end_m3'] = float(env.storage[i])
@@ -230,6 +276,10 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
         raise
     result.update(reward_metrics.summary(detailed=True), **reward_metadata(data),
         reward_penalties=env.reward_settings, reward_aggregation=REWARD_AGGREGATION)
+    result['annual_metrics'] = annual_metrics
+    result['undiscounted_system_reward'] = sum(year['undiscounted_system_return'] for year in annual_metrics)
+    result['undiscounted_mixed_returns'] = np.sum(
+        [year['undiscounted_mixed_returns'] for year in annual_metrics], axis=0).tolist()
     result.update(feasibility.summary())
     result['level_trajectory'] = level_trajectory_summary([feasibility])
     result.update(episode_constraint_status(completed=True, physical_feasible=True,
@@ -248,12 +298,12 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
     result['storage_trajectory'] = dict(initial_m3=initial.tolist(),
         final_m3=env.storage.tolist(), change_m3=result['storage_change_m3'])
     if diagnostics:
+        mean_u = (action_sum/np.maximum(active_count, 1)).tolist()
         result.update(energy_by_reservoir_TWh=(energy_by_reservoir/1e6).tolist(),
             spill_by_reservoir_billion_m3=(spill_by_reservoir/1e9).tolist(),
             end_storage_fraction=((env.storage-data.vmin)/(data.vmax-data.vmin)).tolist(),
             total_storage_depletion_billion_m3=float((initial-env.storage).sum()/1e9),
-            mean_u=(action_sum/np.maximum(active_count, 1)).tolist(),
-            mean_mapping_fraction=(mapped_sum/np.maximum(active_count, 1)).tolist(),
+            mean_u=mean_u, mean_mapping_fraction=mean_u.copy(),
             active_days=active_count.astype(int).tolist(),
             mean_net_head_m=(head_sum/(env.stop-env.start)).tolist(),
             min_net_head_m=head_min.tolist(), max_net_head_m=head_max.tolist())

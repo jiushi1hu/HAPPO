@@ -2,6 +2,7 @@
 import numpy as np
 import torch
 import torch.nn as nn
+from harl.common.advantages import advantage_mode, active_row_advantages, all_row_advantages
 from harl.utils.envs_tools import check
 from harl.utils.models_tools import get_grad_norm
 from harl.algorithms.actors.on_policy_base import OnPolicyBase
@@ -169,7 +170,7 @@ class HAPPO(OnPolicyBase):
         return policy_loss, dist_entropy, actor_grad_norm, imp_weights
 
     def train(self, actor_buffer, advantages, state_type, diagnostics=False,
-              advantages_normalized=False):
+              advantages_normalized=False, epoch_orders=None):
         """Perform a training update using minibatch GD.
         Args:
             actor_buffer: (OnPolicyActorBuffer) buffer containing training data related to actor.
@@ -202,21 +203,21 @@ class HAPPO(OnPolicyBase):
                 train_info.update(self.surrogate_changes(zero, zero))
             return dict(train_info, **budget_info)
 
-        if (not advantages_normalized and
-                not self.args.get("normalize_shared_advantages", False)):
-            advantages_copy = advantages.copy()
-            advantages_copy[actor_buffer.active_masks[:-1] == 0.0] = np.nan
-            mean_advantages = np.nanmean(advantages_copy)
-            std_advantages = np.nanstd(advantages_copy)
-            advantages = (advantages - mean_advantages) / (std_advantages + 1e-5)
+        if not advantages_normalized:
+            mode = advantage_mode(self.args)
+            if mode == 'active_rows':
+                advantages = active_row_advantages(advantages, actor_buffer.active_masks[:-1])
+            elif mode == 'all_rows':
+                advantages = all_row_advantages(advantages)
 
         surrogate_before = (self.surrogate_metrics(actor_buffer, advantages)
                             if diagnostics else None)
         num_updates = 0
         ratio_sum = 0.
-        for _ in range(self.ppo_epoch):
+        for epoch in range(self.ppo_epoch):
             data_generator = actor_buffer.feed_forward_generator_actor(
                 advantages, self.actor_num_mini_batch,
+                transition_order=None if epoch_orders is None else epoch_orders[epoch],
             )
 
             for sample in data_generator:

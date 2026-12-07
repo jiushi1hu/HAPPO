@@ -8,7 +8,7 @@ from harl.utils.models_tools import (
     update_linear_schedule,
 )
 from harl.utils.envs_tools import check
-from harl.models.value_function_models.v_net import VNet
+from harl.models.value_function_models.v_net import ReservoirCritics, build_critic
 
 
 def validate_value_normalization(use_clipped_value_loss, use_valuenorm):
@@ -45,7 +45,7 @@ class VCritic:
 
         self.share_obs_space = cent_obs_space
 
-        self.critic = VNet(args, self.share_obs_space, self.device)
+        self.critic = build_critic(args, self.share_obs_space, self.device)
 
         self.critic_optimizer = torch.optim.Adam(
             self.critic.parameters(),
@@ -150,12 +150,14 @@ class VCritic:
 
         self.critic_optimizer.zero_grad()
 
-        (value_loss * self.value_loss_coef).backward()
-
+        networks = self.critic if isinstance(self.critic, ReservoirCritics) else (self.critic,)
+        # cal_value_loss reports the mean across rows and reservoirs. Each
+        # independent critic optimizes its own mean and has its own norm cap.
+        (value_loss * self.value_loss_coef * len(networks)).backward()
         if self.use_max_grad_norm:
-            critic_grad_norm = nn.utils.clip_grad_norm_(
-                self.critic.parameters(), self.max_grad_norm
-            )
+            norms = [nn.utils.clip_grad_norm_(net.parameters(), self.max_grad_norm)
+                     for net in networks]
+            critic_grad_norm = torch.stack(norms).norm()
         else:
             critic_grad_norm = get_grad_norm(self.critic.parameters())
 
@@ -168,7 +170,7 @@ class VCritic:
         Args:
             critic_buffer: (OnPolicyCriticBufferEP or OnPolicyCriticBufferFP) buffer containing training data related to critic.
             value_normalizer: (ValueNorm) normalize the rewards, denormalize critic outputs.
-            update_normalizer_once: the HAPPO runner updates from the
+            update_normalizer_once: the HAPPO runners update from the
                 complete rollout once before all critic epochs. The default
                 retains the per-minibatch mode for direct low-level callers.
         Returns:
@@ -186,6 +188,7 @@ class VCritic:
         train_info["value_loss"] = 0
         train_info["critic_grad_norm"] = 0
 
+        num_updates = 0
         for _ in range(self.critic_epoch):
             data_generator = critic_buffer.feed_forward_generator_critic(
                 self.critic_num_mini_batch
@@ -197,14 +200,15 @@ class VCritic:
                     update_normalizer=not update_normalizer_once
                 )
 
+                num_updates += 1
                 train_info["value_loss"] += value_loss.item()
                 train_info["critic_grad_norm"] += critic_grad_norm
 
-        num_updates = self.critic_epoch * self.critic_num_mini_batch
 
         for k, _ in train_info.items():
             train_info[k] /= num_updates
 
+        train_info["optimizer_steps"] = num_updates
         return train_info
 
     def prep_training(self):

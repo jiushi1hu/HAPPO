@@ -14,6 +14,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from harl.common.advantages import NORMALIZATION_LABELS, SYSTEM_NORMALIZATION_LABELS, advantage_mode, learning_objective
+from harl.common.replay_provenance import validate_replay_sources
 from harl.common.valuenorm import ValueNorm
 from harl.envs.cascade_reservoir.data_loader import CascadeData, IDS
 from harl.envs.cascade_reservoir.episodes import episode_environment, positive_integer
@@ -22,19 +24,26 @@ from harl.envs.cascade_reservoir.evaluation import (
     DailyLimitMetrics, _attach_evaluation_progress, episode_constraint_status)
 from harl.envs.cascade_reservoir.reservoir_physics import InfeasibleCascade
 from harl.envs.cascade_reservoir.reward import (
-    EpisodeRewardMetrics, SYSTEM_REWARD_DEFINITION, reward_metadata, validate_discount_factor)
+    EpisodeRewardMetrics, reward_metadata, validate_discount_factor)
+from harl.envs.cascade_reservoir.trajectory_diagnostics import (
+    ECOLOGICAL_ACTION_DIAGNOSTIC_FIELDS, ecological_action_diagnostics)
 from harl.models.policy_models.stochastic_policy import StochasticPolicy
-from harl.models.value_function_models.v_net import VNet
+from harl.models.value_function_models.v_net import build_critic
 
 
 ROOT = Path(__file__).resolve().parents[3]
 CHECKPOINT_FORMAT = 'cascade_reservoir_inference'
-CHECKPOINT_VERSION = 2
+CHECKPOINT_VERSION = 9
 REPLAY_TRACE_FIELDS = (
     'phase', 'seed', 'policy_update', 'episode_step', 'date', 'reservoir',
     'policy_action_index', 'command_action_index', 'effective_action_index',
+    'command_delta_bins', 'release_delta_m3s', 'storage_change_m3',
+    'cumulative_ecological_deficit_m3',
     'action_overridden', 'controllable', 'normalized_action', 'mapping_fraction',
+    'mapping_min_m3s', 'mapping_max_m3s', 'target_release_m3s', 'realized_action',
+    'correction_magnitude', 'correction_penalty', 'action_violation',
     'policy_action_probability', 'command_probability', 'command_log_probability', 'entropy',
+    'probability_source', 'action_selection', *ECOLOGICAL_ACTION_DIAGNOSTIC_FIELDS,
     'storage_start_m3', 'storage_end_m3', 'level_start_m', 'level_end_m',
     'external_inflow_m3s', 'inflow_m3s', 'release_m3s', 'turbine_flow_m3s', 'spill_m3s',
     'spill_volume_m3', 'net_head_m', 'power_MW', 'energy_MWh',
@@ -42,12 +51,13 @@ REPLAY_TRACE_FIELDS = (
     'next_state_level_lower_m', 'next_state_level_upper_m', 'balance_residual_m3',
     'local_generation_reward', 'local_reward_penalty', 'local_reward', 'global_reward',
     'mixed_reward', 'system_reward', 'legacy_team_reward',
+    'navigation_flow_shortfall_m3s', 'navigation_flow_deficit_m3',
+    'guaranteed_output_shortfall_mw', 'guaranteed_output_deficit_mwh',
     'ecological_flow_shortfall_m3s', 'ecological_flow_deficit_m3',
     'critic_reward_layout', 'value_channel', 'value_basis', 'learning_reward',
     'value', 'next_value', 'td_residual', 'realized_learning_reward_to_go',
     'replay_gae_target', 'replay_gae_advantage',
-    'shared_team_value', 'next_shared_team_value', 'shared_team_td_residual',
-    'realized_shared_team_reward_to_go', 'realized_mixed_reward_to_go',
+    'realized_system_reward_to_go', 'realized_mixed_reward_to_go',
     'legacy_team_value', 'realized_legacy_team_reward_to_go',
 )
 
@@ -92,6 +102,10 @@ def _state_copy(module):
     return result
 
 
+def model_parameter_hash(module):
+    return _state_hash(module.state_dict())
+
+
 def _state_hash(state):
     if not isinstance(state, dict) or not state:
         raise ValueError('Checkpoint model state must be a nonempty tensor mapping')
@@ -110,75 +124,38 @@ def _state_hash(state):
 
 
 def _critic_layout(metadata):
-    """Validate the HAPPO critic layout and its actor value channels."""
+    """Validate the mixed-return heads, including historical labeled HAPPO layouts."""
     if metadata.get('algorithm_name') != 'happo':
-        raise ValueError('Checkpoint must contain a HAPPO policy')
+        raise ValueError('Checkpoint requires an explicitly labeled HAPPO policy')
     dimension = metadata['critic_output_dim']
     if isinstance(dimension, (bool, np.bool_)) or not isinstance(dimension, (int, np.integer)):
         raise ValueError('Checkpoint critic output dimension must be an integer')
+    explicit = 'critic_reward_layout' in metadata or 'actor_value_channels' in metadata
+    if not explicit:
+        if dimension != len(IDS)+1:
+            raise ValueError('Unversioned HAPPO critic layouts require six outputs')
+        return 'mixed_by_reservoir_then_legacy_team', tuple(range(len(IDS))), int(dimension)
     layout = metadata.get('critic_reward_layout')
     channels = metadata.get('actor_value_channels')
     if (not isinstance(channels, (list, tuple)) or len(channels) != len(IDS) or
             any(isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer))
                 for value in channels)):
         raise ValueError('Checkpoint actor value channels must identify five integer heads')
-    if layout == 'shared_team':
-        expected_dimension, expected_channels = 1, (0,)*len(IDS)
+    if layout in ('system_reward', 'system_value_mixed_actor_rewards'):
+        expected_dimension = 1
     elif layout == 'mixed_by_reservoir':
-        expected_dimension, expected_channels = len(IDS), tuple(range(len(IDS)))
+        expected_dimension = len(IDS)
+    elif layout == 'mixed_by_reservoir_then_legacy_team':
+        expected_dimension = len(IDS)+1
     else:
         raise ValueError('Unsupported checkpoint critic reward layout')
+    expected_channels = (0,)*len(IDS) if expected_dimension == 1 else tuple(range(len(IDS)))
     if dimension != expected_dimension or tuple(channels) != expected_channels:
         raise ValueError('Checkpoint critic reward layout, dimensions and actor channels disagree')
     return layout, expected_channels, expected_dimension
 
 
-def save_checkpoint(runner, path):
-    """Exclusively save the completed policy, without changing runner or RNG state."""
-    path = Path(path)
-    if path.exists():
-        raise FileExistsError('Checkpoint already exists: '+str(path))
-    if runner.update_count < 1:
-        raise ValueError('A checkpoint requires a completed policy update')
-    if len(runner.actor) != len(IDS):
-        raise ValueError('Checkpoint requires five actors')
-    layout_metadata = dict(algorithm_name=getattr(runner, 'algorithm_name', 'happo'),
-        critic_output_dim=runner.critic_output_dim, critic_reward_layout=runner.critic_reward_layout,
-        actor_value_channels=list(runner.actor_value_channels))
-    _critic_layout(layout_metadata)
-    actor_states = [_state_copy(actor.actor) for actor in runner.actor]
-    critic_state = _state_copy(runner.critic.critic)
-    normalizer_state = (None if runner.value_normalizer is None else
-                        _state_copy(runner.value_normalizer))
-    data_hashes = dict(runner.data.hashes)
-    if any(_file_hash(runner.data.root/name) != expected for name, expected in data_hashes.items()):
-        raise ValueError('Source dataset changed after it was loaded')
-    settings = _plain(dict(physical=runner.physical_config, algorithm=runner.algo_args))
-    metadata = _plain(dict(seed=runner.seed, policy_update=runner.update_count,
-        policy_episode=runner.completed_episodes, training_steps=runner.training_steps,
-        episode_horizon_days=runner.length, action_bins=runner.action_bins,
-        reservoir_ids=list(IDS), **layout_metadata,
-        observation=runner.envs[0].observation_metadata(), settings=settings,
-        settings_sha256=_digest(settings), data_root=runner.data.root,
-        data_hashes=data_hashes, source_hashes=_source_hashes(),
-        training_years=list(runner.data.training_years),
-        evaluation_years=list(runner.data.evaluation_years),
-        evaluation_labels=list(runner.data.evaluation_labels),
-        model_hashes=dict(actors=[_state_hash(s) for s in actor_states],
-            critic=_state_hash(critic_state),
-            value_normalizer=None if normalizer_state is None else _state_hash(normalizer_state)),
-        purpose='deterministic evaluation replay; training resume is not implemented',
-        torch_version=str(torch.__version__), numpy_version=str(np.__version__)))
-    credit_assignment = runner.credit_assignment
-    metadata['happo_credit_assignment'] = credit_assignment
-    metadata['actor_advantage_estimator'] = {
-        'team_gae': 'shared_team_gae',
-        'mixed_gae': 'per_reservoir_mixed_gae',
-        'counterfactual': 'one_step_counterfactual',
-    }[credit_assignment]
-    payload = dict(format=CHECKPOINT_FORMAT, version=CHECKPOINT_VERSION,
-        metadata=metadata, metadata_sha256=_digest(metadata), actors=actor_states,
-        critic=critic_state, value_normalizer=normalizer_state)
+def _save_exclusive(path, payload):
     path.parent.mkdir(parents=True, exist_ok=True)
     created = False
     try:
@@ -192,9 +169,74 @@ def save_checkpoint(runner, path):
         if created:
             path.unlink()
         raise
+
+
+def save_round_actor(runner):
+    """Save the five independent actors evaluated at this round."""
+    path = runner.checkpoint_dir / 'actors' / f'round_{runner.update_count:06d}.pt'
+    actors = [_state_copy(agent.actor) for agent in runner.actor]
+    metadata = dict(format='cascade_happo_round_actors_v3', observation=runner.envs[0].observation_metadata(),
+                    seed=int(runner.seed),
+                    policy_update=int(runner.update_count), training_steps=int(runner.training_steps),
+                    run_id=runner.run_id, action_bins=runner.action_bins,
+                    model=_plain(runner.algo_args['model']), reservoir_ids=list(IDS))
+    _save_exclusive(path, dict(metadata, actors=actors))
+    return dict(path=str(path.resolve()), sha256=_file_hash(path), **metadata)
+
+
+def save_checkpoint(runner, path):
+    """Exclusively save the completed policy, without changing runner or RNG state."""
+    path = Path(path)
+    if path.exists():
+        raise FileExistsError('Checkpoint already exists: '+str(path))
+    if runner.update_count < 1:
+        raise ValueError('A checkpoint requires a completed policy update')
+    if len(runner.actor) != len(IDS):
+        raise ValueError('Checkpoint requires five actors')
+    layout_metadata = dict(algorithm_name=runner.algorithm_name,
+        critic_output_dim=runner.critic_output_dim, critic_reward_layout=runner.critic_reward_layout,
+        actor_value_channels=list(runner.actor_value_channels))
+    _critic_layout(layout_metadata)
+    if len({id(agent.actor) for agent in runner.actor}) != len(IDS):
+        raise ValueError('HAPPO requires five independent actor networks')
+    actor_states = [_state_copy(agent.actor) for agent in runner.actor]
+    critic_state = _state_copy(runner.critic.critic)
+    normalizer_state = (None if runner.value_normalizer is None else
+                        _state_copy(runner.value_normalizer))
+    data_hashes = dict(runner.data.hashes)
+    if any(_file_hash(runner.data.root/name) != expected for name, expected in data_hashes.items()):
+        raise ValueError('Source dataset changed after it was loaded')
+    settings = _plain(dict(physical=runner.physical_config, algorithm=runner.algo_args))
+    metadata = _plain(dict(seed=runner.seed, policy_update=runner.update_count, policy_stage='post_update',
+        policy_episode=runner.completed_episodes, training_steps=runner.training_steps,
+        episode_horizon_days=runner.length, action_bins=runner.action_bins,
+        reservoir_ids=list(IDS), **layout_metadata, **reward_metadata(runner.data),
+        observation=runner.envs[0].observation_metadata(), settings=settings,
+        settings_sha256=_digest(settings), data_root=runner.data.root,
+        data_hashes=data_hashes, source_hashes=_source_hashes(),
+        training_years=list(runner.data.training_years),
+        validation_years=list(runner.data.validation_years),
+        evaluation_years=list(runner.data.evaluation_years),
+        evaluation_labels=list(runner.data.evaluation_labels),
+        model_hashes=dict(actors=[_state_hash(s) for s in actor_states],
+            critic=_state_hash(critic_state),
+            value_normalizer=None if normalizer_state is None else _state_hash(normalizer_state)),
+        purpose='deterministic evaluation replay; training resume is not implemented',
+        torch_version=str(torch.__version__), numpy_version=str(np.__version__)))
+    metadata['actor_parameter_sharing'] = False
+    source = runner.objective['advantage_source']
+    if source == 'individual_mixed':
+        source = 'per_reservoir_mixed'
+    estimator = 'gae' if runner.algo_args['algo'].get('use_gae', True) else 'discounted_return'
+    metadata['actor_advantage_estimator'] = f'{source}_{estimator}'
+    payload = dict(format=CHECKPOINT_FORMAT, version=CHECKPOINT_VERSION,
+        metadata=metadata, metadata_sha256=_digest(metadata), actors=actor_states,
+        critic=critic_state, value_normalizer=normalizer_state)
+    _save_exclusive(path, payload)
     return dict(path=str(path.resolve()), sha256=_file_hash(path),
         format=CHECKPOINT_FORMAT, version=CHECKPOINT_VERSION,
-        policy_update=int(runner.update_count), policy_episode=int(runner.completed_episodes),
+        policy_update=int(runner.update_count), policy_stage='post_update',
+        policy_episode=int(runner.completed_episodes),
         training_steps=int(runner.training_steps), episode_horizon_days=int(runner.length),
         action_bins=int(runner.action_bins), source_hashes=metadata['source_hashes'],
         data_hashes=data_hashes, settings_sha256=metadata['settings_sha256'])
@@ -229,8 +271,24 @@ def load_checkpoint(path, data_root=None):
     if 'weights_only' in inspect.signature(torch.load).parameters:
         kwargs['weights_only'] = True
     payload = torch.load(Path(path), **kwargs)
-    if (not isinstance(payload, dict) or payload.get('format') != CHECKPOINT_FORMAT or
-            payload.get('version') != CHECKPOINT_VERSION):
+    if not isinstance(payload, dict) or payload.get('format') != CHECKPOINT_FORMAT:
+        raise ValueError('Unsupported cascade inference checkpoint format/version')
+    if payload.get('version') == 8:
+        raise ValueError('Version 8 used the earlier critic and observation implementations; replay with its original revision')
+    if payload.get('version') == 7:
+        raise ValueError('Version 7 used hidden LayerNorm; replay with the original HAPPO revision')
+    if payload.get('version') == 6:
+        raise ValueError('Version 6 used the guaranteed-output observation layout; replay with its original revision')
+    if payload.get('version') == 5:
+        raise ValueError('Version 5 includes February 29; replay with its original calendar revision')
+    if payload.get('version') == 4:
+        raise ValueError('Version 4 used physical-interval action mapping; replay with its original source')
+    if payload.get('version') == 3:
+        raise ValueError('Version 3 uses observations without guaranteed output; replay with its original revision')
+    if payload.get('version') == 2:
+        raise ValueError('Version 2 checkpoints require the source revision that created them '
+                         'due to the observation layout change')
+    if payload.get('version') != CHECKPOINT_VERSION:
         raise ValueError('Unsupported cascade inference checkpoint format/version')
     try:
         metadata = payload['metadata']
@@ -239,29 +297,29 @@ def load_checkpoint(path, data_root=None):
         settings = metadata['settings']
         if _digest(settings) != metadata['settings_sha256']:
             raise ValueError('Checkpoint effective settings hash mismatch')
-        if metadata['source_hashes'] != _source_hashes():
-            raise ValueError('Checkpoint implementation source/config hash mismatch')
+        validate_replay_sources(metadata['source_hashes'], _source_hashes())
         if metadata['reservoir_ids'] != list(IDS):
             raise ValueError('Checkpoint reservoir IDs disagree with the five-reservoir cascade')
         _, _, critic_output_dim = _critic_layout(metadata)
+        shared_actor = metadata.get('actor_parameter_sharing', False)
+        if not isinstance(shared_actor, bool):
+            raise ValueError('Checkpoint actor parameter sharing must be a boolean')
         args = settings['algorithm']
-        credit_mode = args['algo'].get('happo_credit_assignment', 'team_gae')
-        if credit_mode not in ('team_gae', 'mixed_gae', 'counterfactual'):
-            raise ValueError('Checkpoint has unsupported actor credit assignment')
-        if metadata.get('happo_credit_assignment', 'team_gae') != credit_mode:
-            raise ValueError('Checkpoint actor credit metadata disagrees with its settings')
-        if credit_mode == 'counterfactual' and (
-                metadata.get('actor_advantage_estimator') != 'one_step_counterfactual'):
-            raise ValueError('Checkpoint counterfactual metadata is incomplete')
-        if credit_mode == 'mixed_gae' and (
-                metadata.get('critic_reward_layout') != 'mixed_by_reservoir' or
-                metadata.get('actor_advantage_estimator') != 'per_reservoir_mixed_gae'):
-            raise ValueError('Checkpoint mixed_gae metadata is incomplete')
-        if (metadata.get('critic_reward_layout') == 'mixed_by_reservoir') != (credit_mode == 'mixed_gae'):
-            raise ValueError('Checkpoint critic reward layout disagrees with actor credit assignment')
-        if args['algo'].get('share_param', False) is not False or metadata.get('actor_parameter_sharing', False) is not False:
-            raise ValueError('Checkpoint requires independent HAPPO actors')
-        if len(payload['actors']) != len(IDS):
+        layout = metadata.get('critic_reward_layout')
+        if layout in ('system_reward', 'mixed_by_reservoir', 'system_value_mixed_actor_rewards'):
+            if ('critic_mode' in args['algo'] and
+                    learning_objective(args['algo'])['critic_reward_layout'] != layout):
+                raise ValueError('Checkpoint critic layout disagrees with saved critic_mode')
+            source = 'common_system' if layout == 'system_reward' else 'per_reservoir_mixed'
+            if layout == 'system_value_mixed_actor_rewards':
+                source = 'shared_v_per_a'
+            estimator = 'gae' if args['algo'].get('use_gae', True) else 'discounted_return'
+            if metadata.get('actor_advantage_estimator') != f'{source}_{estimator}':
+                raise ValueError('Checkpoint advantage estimator disagrees with critic layout')
+        configured_sharing = args['algo'].get('share_param', False)
+        if not isinstance(configured_sharing, bool) or configured_sharing != shared_actor:
+            raise ValueError('Checkpoint actor-sharing architecture disagrees with its settings')
+        if shared_actor or len(payload['actors']) != len(IDS):
             raise ValueError('Checkpoint requires five actor states')
         hashes = metadata['model_hashes']
         if (hashes['actors'] != [_state_hash(s) for s in payload['actors']] or
@@ -284,10 +342,13 @@ def load_checkpoint(path, data_root=None):
             [data.training_years[0]], 1, metadata['action_bins'])
         if (data.hashes != metadata['data_hashes'] or
                 list(data.training_years) != metadata['training_years'] or
+                list(data.validation_years) != metadata.get('validation_years') or
                 list(data.evaluation_years) != metadata['evaluation_years'] or
                 list(data.evaluation_labels) != metadata['evaluation_labels']):
             raise ValueError('Checkpoint dataset/split provenance mismatch')
-        if env.observation_metadata() != metadata['observation']:
+        saved_observation = dict(metadata['observation'])
+        saved_observation.setdefault('observation_normalization', 'original')
+        if env.observation_metadata() != saved_observation:
             raise ValueError('Checkpoint observation layout mismatch')
         network_args = {**args['model'], **args['algo'], 'critic_output_dim': critic_output_dim}
         # Initializers consume RNG, so reconstruction must restore its caller's
@@ -295,7 +356,7 @@ def load_checkpoint(path, data_root=None):
         with torch.random.fork_rng(devices=[]):
             actors = [_FrozenActor(network_args, env.observation_space[i], env.action_space[i], state)
                       for i, state in enumerate(payload['actors'])]
-            critic = VNet(network_args, env.share_observation_space[0])
+            critic = build_critic(network_args, env.share_observation_space[0])
             critic.load_state_dict(payload['critic'], strict=True)
             critic.requires_grad_(False).eval()
             normalizer = None
@@ -366,6 +427,8 @@ class FrozenCascadePolicy:
         years = [int(y) for y in years]
         if set(years).issubset(self.data.training_years):
             phase = 'training_evaluation'
+        elif set(years).issubset(self.data.validation_years):
+            phase = 'validation'
         elif set(years).issubset(self.data.evaluation_years):
             phase = 'evaluation'
         else:
@@ -378,12 +441,18 @@ class FrozenCascadePolicy:
                     isinstance(index, (bool, np.bool_)) or not isinstance(index, (int, np.integer)) or
                     not 0 <= index < self.action_bins):
                 raise ValueError('Overrides require (one-based step, reservoir ID): valid discrete index')
-        env = episode_environment(self.data, self.physical_config, years, days, self.action_bins)
+        training_cutoff = phase == 'training_evaluation' and self.physical_config.get('partial_episode_bootstrap', False)
+        env = episode_environment(self.data, self.physical_config, years, days, self.action_bins,
+                                  training_cutoff=training_cutoff)
         initial = env.storage.copy()
         limits, metrics = DailyLimitMetrics(env), EpisodeRewardMetrics(self.gamma)
         rows, rewards, value_history, next_value_history = [], [], [], []
         mixed_rewards, team_rewards, legacy_rewards = [], [], []
         energy, spill, residual = 0., 0., 0.
+        system_actor = self.critic_reward_layout == 'system_reward'
+        shared_v_per_a = self.critic_reward_layout == 'system_value_mixed_actor_rewards'
+        legacy_value = self.critic_reward_layout == 'mixed_by_reservoir_then_legacy_team'
+        cumulative_deficit = np.zeros(len(IDS))
         energy_by, spill_by = np.zeros(5), np.zeros(5)
         for step in range(1, days+1):
             observations, values = env.actor_observations(), self._values(env.state())
@@ -401,7 +470,8 @@ class FrozenCascadePolicy:
                 _attach_evaluation_progress(exc, env, metrics, energy)
                 raise
             transition = env.last_transition
-            next_values = np.zeros(self.critic_output_dim) if step == days else self._values(env.state())
+            next_values = (np.zeros(self.critic_output_dim) if step == days and not training_cutoff
+                           else self._values(env.state()))
             metrics.update(transition)
             limits.update()
             energy += float(transition['energy'].sum())
@@ -409,9 +479,12 @@ class FrozenCascadePolicy:
             energy_by += transition['energy']
             spill_by += transition['spill']*env.physics.dt
             residual = max(residual, float(np.abs(transition['residual']).max()))
-            team = self.critic_reward_layout == 'shared_team'
-            rewards.append(np.asarray([transition['system_reward']]) if team else
-                           np.asarray(transition['mixed_rewards']).copy())
+            if system_actor:
+                rewards.append(np.array([transition['system_reward']]))
+            elif legacy_value:
+                rewards.append(np.r_[transition['mixed_rewards'], transition['reward']])
+            else:
+                rewards.append(np.asarray(transition['mixed_rewards']).copy())
             value_history.append(values)
             next_value_history.append(next_values)
             mixed_rewards.append(np.asarray(transition['mixed_rewards']).copy())
@@ -419,7 +492,7 @@ class FrozenCascadePolicy:
             legacy_rewards.append(float(transition['reward']))
             for i, name in enumerate(IDS):
                 channel = self.actor_value_channels[i]
-                learning_reward = rewards[-1][channel]
+                learning_reward = rewards[-1][i if shared_v_per_a else channel]
                 td = float(learning_reward+self.gamma*next_values[channel]-values[channel])
                 distribution = distributions[i]
                 shortfalls = transition.get('service_shortfalls')
@@ -430,30 +503,45 @@ class FrozenCascadePolicy:
                     effective_action_index=int(transition['actions'][i]),
                     action_overridden=int((step, name) in overrides), controllable=int(transition['controls'][i]),
                     normalized_action=float(transition['normalized_actions'][i]),
-                    mapping_fraction=float(transition['normalized_actions'][i]**2),
+                    mapping_fraction=float(transition['normalized_actions'][i]),
+                    mapping_min_m3s=float(transition['mapping_min'][i]),
+                    mapping_max_m3s=float(transition['mapping_max'][i]),
+                    target_release_m3s=float(transition['target_release'][i]),
+                    realized_action=float(transition['realized_action'][i]),
+                    correction_magnitude=float(transition['correction_magnitude'][i]),
+                    correction_penalty=float(transition['correction_penalty'][i]),
+                    action_violation=int(transition['action_violation'][i]),
                     policy_action_probability=float(distribution.probs[0, policy_actions[i]]),
                     command_probability=float(distribution.probs[0, commands[i]]),
                     command_log_probability=float(distribution.log_probs(torch.tensor([[commands[i]]])).item()),
                     entropy=float(distribution.entropy().item()),
+                    probability_source='checkpoint_post_update', action_selection='argmax',
                     local_generation_reward=float(transition['local_generation_rewards'][i]),
                     local_reward_penalty=float(transition['local_reward_penalties'][i]),
                     local_reward=float(transition['local_rewards'][i]), global_reward=float(transition['global_reward']),
                     mixed_reward=float(transition['mixed_rewards'][i]), system_reward=float(transition['system_reward']),
                     legacy_team_reward=float(transition['reward']),
                     critic_reward_layout=self.critic_reward_layout, value_channel=channel,
-                    value_basis='shared_team_system_reward' if team else 'own_mixed_reward',
+                    value_basis='system_return' if self.critic_output_dim == 1 else 'own_mixed_reward',
                     learning_reward=float(learning_reward), value=float(values[channel]),
                     next_value=float(next_values[channel]), td_residual=td,
                     realized_learning_reward_to_go=0., replay_gae_target=0., replay_gae_advantage=0.,
-                    shared_team_value=float(values[0]) if team else None,
-                    next_shared_team_value=float(next_values[0]) if team else None,
-                    shared_team_td_residual=td if team else None,
-                    realized_shared_team_reward_to_go=0.,
-                    legacy_team_value=None,
+                    realized_system_reward_to_go=0.,
+                    legacy_team_value=float(values[-1]) if legacy_value else None,
                     realized_mixed_reward_to_go=0.,
                     realized_legacy_team_reward_to_go=0.,
+                    navigation_flow_shortfall_m3s=float(shortfalls['navigation_flow'][i]),
+                    navigation_flow_deficit_m3=float(integrals['navigation_flow'][i]),
+                    guaranteed_output_shortfall_mw=float(shortfalls['guaranteed_output'][i]),
+                    guaranteed_output_deficit_mwh=float(integrals['guaranteed_output'][i]),
                     ecological_flow_shortfall_m3s=None if shortfalls is None else float(shortfalls['ecological_flow'][i]),
                     ecological_flow_deficit_m3=None if integrals is None else float(integrals['ecological_flow'][i]))
+                requirements = env.operation_reward.requirements
+                row.update(ecological_action_diagnostics(distribution.probs[0].detach().cpu().numpy(),
+                    transition['low'][i], transition['high'][i],
+                    None if requirements is None else requirements.ecological_flow_m3s[i],
+                        mapping_min=transition['mapping_min'][i], mapping_max=transition['mapping_max'][i],
+                    forced_release=transition['release'][i] if not transition['controls'][i] else None))
                 for field, source in (
                     ('storage_start_m3', 'storage_start'), ('storage_end_m3', 'storage_end'),
                     ('level_start_m', 'levels_start'), ('level_end_m', 'levels_end'),
@@ -465,10 +553,18 @@ class FrozenCascadePolicy:
                     ('next_state_level_upper_m', 'next_state_level_upper_m'), ('balance_residual_m3', 'residual')):
                     row[field] = float(transition[source][i])
                 row['spill_volume_m3'] = float(transition['spill'][i]*env.physics.dt)
+                previous = rows[-len(IDS)] if step > 1 else None
+                row['command_delta_bins'] = commands[i] - previous['command_action_index'] if previous else None
+                row['release_delta_m3s'] = row['release_m3s'] - previous['release_m3s'] if previous else None
+                row['storage_change_m3'] = row['storage_end_m3'] - initial[i]
+                deficit = row['ecological_flow_deficit_m3']
+                if deficit is not None:
+                    cumulative_deficit[i] += deficit
+                row['cumulative_ecological_deficit_m3'] = cumulative_deficit[i] if deficit is not None else None
                 rows.append(row)
-        remaining = np.zeros(self.critic_output_dim)
+        remaining = np.zeros_like(rewards[0])
         remaining_mixed, remaining_team, remaining_legacy = np.zeros(len(IDS)), 0., 0.
-        replay_gae = np.zeros(self.critic_output_dim)
+        replay_gae = np.zeros_like(rewards[0])
         for t in reversed(range(days)):
             remaining = rewards[t]+self.gamma*remaining
             remaining_mixed = mixed_rewards[t]+self.gamma*remaining_mixed
@@ -478,10 +574,11 @@ class FrozenCascadePolicy:
             replay_gae = delta+self.gamma*self.gae_lambda*replay_gae
             for i in range(5):
                 row, channel = rows[5*t+i], self.actor_value_channels[i]
-                row['realized_learning_reward_to_go'] = float(remaining[channel])
-                row['replay_gae_advantage'] = float(replay_gae[channel])
-                row['replay_gae_target'] = float(replay_gae[channel]+value_history[t][channel])
-                row['realized_shared_team_reward_to_go'] = float(remaining_team)
+                signal = i if shared_v_per_a else channel
+                row['realized_learning_reward_to_go'] = float(remaining[signal])
+                row['replay_gae_advantage'] = float(replay_gae[signal])
+                row['replay_gae_target'] = float(replay_gae[signal]+value_history[t][channel])
+                row['realized_system_reward_to_go'] = float(remaining_team)
                 row['realized_mixed_reward_to_go'] = float(remaining_mixed[i])
                 row['realized_legacy_team_reward_to_go'] = float(remaining_legacy)
         feasible = limits.finish()
@@ -496,20 +593,20 @@ class FrozenCascadePolicy:
         totals.update(episode_constraint_status(completed=True, physical_feasible=True,
             service_shortfalls=totals['service_shortfalls']))
         totals['mixed_reward_definition'] = totals['actor_reward_definition']
-        team = self.critic_reward_layout == 'shared_team'
-        if team:
-            totals['actor_reward_definition'] = SYSTEM_REWARD_DEFINITION
-        totals['advantage_source'] = 'shared_team' if team else 'individual_mixed'
-        totals['advantage_normalization'] = ('once_over_common_rollout_rows' if team else
-            'per_reservoir_over_common_rollout_rows' if (self.critic_reward_layout == 'mixed_by_reservoir' or
-                self.metadata['settings']['algorithm']['algo'].get(
-                    'normalize_shared_advantages', False)) else 'per_reservoir_over_controllable_rows')
+        if system_actor:
+            totals['actor_reward_definition'] = totals['system_reward_definition']
+        totals['advantage_source'] = ('shared_v_per_a' if shared_v_per_a else
+                                      'common_system' if system_actor else 'individual_mixed')
+        labels = SYSTEM_NORMALIZATION_LABELS if system_actor else NORMALIZATION_LABELS
+        totals['advantage_normalization'] = labels[
+            advantage_mode(self.metadata['settings']['algorithm']['algo'])]
         return dict(status='ok', phase=phase, seed=self.metadata['seed'],
             policy_update=self.metadata['policy_update'], policy_episode=self.metadata['policy_episode'],
             training_steps=self.metadata['training_steps'], source_years=used_years,
-            episode_horizon_days=days, completed_steps=days,
+            episode_horizon_days=days, completed_steps=days, final_truncated=training_cutoff,
             critic_reward_layout=self.critic_reward_layout, critic_output_dim=self.critic_output_dim,
             actor_value_channels=list(self.actor_value_channels),
+            actor_advantage_channels=(list(range(len(IDS))) if shared_v_per_a else list(self.actor_value_channels)),
             start_date=env.data.dates[0].isoformat(), end_date=env.data.dates[-1].isoformat(),
             energy_MWh=energy, energy_TWh=energy/1e6, spill_volume_m3=spill,
             energy_by_reservoir_TWh=(energy_by/1e6).tolist(),
@@ -517,11 +614,12 @@ class FrozenCascadePolicy:
             **storage_change_summary(initial, env.storage),
             max_balance_residual_m3=residual,
             **{key:value for key,value in feasible.items() if key not in totals}, **env.observation_metadata(),
-            **totals,
+            **env.observation_clipping_log(), **totals,
             reward_penalties=dict(env.reward_settings),
             action_overrides=[dict(episode_step=int(step), reservoir=name, action_index=int(index))
                               for (step, name), index in sorted(overrides.items())],
             trace_rows=len(rows), value_interpretation='saved frozen critic in reward units; '
-                'value_basis and value_channel identify the actual training reward; '
+                'value_basis and value_channel identify the critic target; learning_reward feeds actor TD; '
+                'replay_gae_target is the actor trace plus its baseline; '
                 'mixed/system/legacy Monte Carlo accounting is independent of critic heads; '
                 'replay GAE uses this evaluation trajectory and does not reconstruct training advantages')

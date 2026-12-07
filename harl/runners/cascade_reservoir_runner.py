@@ -1,4 +1,4 @@
-"""Five-year cascade HAPPO with one complete episode per process-parallel lane."""
+"""Train sequential cascade HAPPO on complete process-parallel episodes."""
 import copy
 from pathlib import Path
 import random
@@ -6,6 +6,8 @@ import time
 import numpy as np
 import torch
 
+from harl.models.base.distributions import ACTION_HEADS
+from harl.common.advantages import learning_objective
 from harl.algorithms.actors.happo import HAPPO
 from harl.algorithms.critics.v_critic import VCritic, validate_value_normalization
 from harl.common.buffers.on_policy_actor_buffer import OnPolicyActorBuffer
@@ -15,10 +17,9 @@ from harl.envs.cascade_reservoir.episodes import episode_environment, positive_i
 from harl.envs.cascade_reservoir.parallel_env import ParallelCascadeEnvs
 from harl.envs.cascade_reservoir.evaluation import evaluate_policy, episode_constraint_status
 from harl.envs.cascade_reservoir.periodic_evaluation import (
-    evaluate_periodic_policy, select_periodic_windows)
+    evaluate_periodic_policy, select_periodic_window)
 from harl.envs.cascade_reservoir.reservoir_physics import InfeasibleCascade
 from harl.envs.cascade_reservoir.level_ramp import conflicts_from_exception
-from harl.envs.cascade_reservoir.counterfactual_credit import validate_credit_assignment
 from harl.envs.cascade_reservoir.reward import (
     ACTOR_REWARD_DEFINITION, SYSTEM_REWARD_DEFINITION, EpisodeRewardMetrics,
     reward_settings, validate_discount_factor)
@@ -50,61 +51,57 @@ def validate_seed(value):
 
 
 def value_normalization_update_schedule(use_valuenorm):
-    """Describe the ValueNorm update schedule without changing its state."""
+    """Describe the ValueNorm update timing."""
     if not isinstance(use_valuenorm, bool):
         raise ValueError('use_valuenorm must be a boolean')
-    if not use_valuenorm:
-        return 'disabled'
-    return 'once_per_rollout_before_critic_epochs'
+    return 'once_per_rollout_before_critic_epochs' if use_valuenorm else 'disabled'
 
 
 class CascadeReservoirRunner(OnPolicyHARunner):
-    """Independent reservoir actors, centralized critic, and uninterrupted episodes."""
+    """Five independent actors with centralized per-reservoir critics or a shared scalar baseline."""
 
     algorithm_name = 'happo'
-    critic_reward_layout = 'shared_team'
-    actor_value_channels = (0, 0, 0, 0, 0)
 
     def __init__(self, data, physical_config, algo_args, seed, episode_log=None, step_log=None,
-                 periodic_windows=None, training_sampler=None,
-                 trajectory_log=None, checkpoint_dir=None, counterfactual_log=None,
-                 correctness_enabled=False, ramp_conflict_log=None):
+                 periodic_window=None, training_sampler=None,
+                 trajectory_log=None, checkpoint_dir=None, ramp_conflict_log=None, correction_diagnostics=None):
+        self.correction_diagnostics = correction_diagnostics
         seed = validate_seed(seed)
         self.data, self.physical_config = data, physical_config
-        self.requested_args = copy.deepcopy(algo_args)
         self.algo_args = args = copy.deepcopy(algo_args)
         args['algo']['gamma'] = validate_discount_factor(args['algo']['gamma'])
         args['algo']['gae_lambda'] = validate_gae_lambda(args['algo']['gae_lambda'])
-        self.credit_assignment = validate_credit_assignment(args['algo'].get('happo_credit_assignment', 'team_gae'))
-        self.counterfactual_batch_size = positive_integer(args['algo'].get('counterfactual_batch_size', 4096),
-                                                         'counterfactual_batch_size')
-        self.counterfactual_credit = self.counterfactual_advantages = None
-        self.counterfactual_context = self.counterfactual_probabilities = None
-        self.counterfactual_log = counterfactual_log
+        if args['algo'].get('share_param') or not args['algo'].get('mask_inactive_factors', True):
+            raise ValueError('HAPPO requires independent actors and neutral factors on forced decisions')
+        self.action_aggregation = args['algo']['action_aggregation']
+        self.fixed_order = args['algo'].get('fixed_order', False)
+        args['algo'].setdefault('critic_mode', 'per_reservoir')
+        self.objective = learning_objective(args['algo'])
+        self.critic_reward_layout = self.objective['critic_reward_layout']
+        self.actor_value_channels = tuple(self.objective['actor_value_channels'])
+        self.shared_v_per_a = self.objective['advantage_source'] == 'shared_v_per_a'
+        self.actor_advantage_channels = (tuple(range(len(self.actor_value_channels))) if self.shared_v_per_a
+                                         else self.actor_value_channels)
+        self.critic_output_dim = max(self.actor_value_channels) + 1
         self.ramp_conflict_log = ramp_conflict_log
-        if counterfactual_log is not None and self.credit_assignment != 'counterfactual':
-            raise ValueError('Counterfactual traces require counterfactual credit assignment')
         validate_value_normalization(args['algo']['use_clipped_value_loss'], args['train']['use_valuenorm'])
         self.length = positive_integer(args['train']['episode_length'], 'episode_days')
         self.n_envs = positive_integer(args['train']['n_rollout_threads'], 'parallel_envs')
-        if args['model'].get('action_distribution') != 'categorical':
-            raise ValueError('Cascade controls require categorical discrete actions')
+        if args['model'].get('action_distribution') not in ACTION_HEADS:
+            raise ValueError('Unknown discrete action distribution')
         self.action_bins = positive_integer(args['model'].get('action_bins', 100), 'action_bins')
         if self.action_bins < 2:
             raise ValueError('action_bins must be at least 2')
-        for key in ('use_policy_active_masks', 'mask_inactive_factors'):
-            if not args['algo'].get(key, False):
-                raise ValueError('Forced cascade actions require '+key)
-        if args['algo'].get('share_param', False):
-            raise ValueError('The cascade requires independent actors')
+        if not args['algo'].get('use_policy_active_masks', False):
+            raise ValueError('Forced cascade actions require use_policy_active_masks')
         for key in ('actor_num_mini_batch', 'critic_num_mini_batch'):
             count = positive_integer(args['algo'][key], key)
             if self.length*self.n_envs % count:
                 raise ValueError(key+' must divide all collected daily transitions')
-        self.windows = training_windows(data, self.length)
-        self.eval_interval = positive_integer(args['experiment'].get('eval_interval', 1), 'eval_interval')
-        self.periodic_windows = copy.deepcopy(
-            select_periodic_windows(data) if periodic_windows is None else periodic_windows)
+        self.partial_episode_bootstrap = physical_config.get('partial_episode_bootstrap', False)
+        self.windows = training_windows(data, self.length, require_successor=self.partial_episode_bootstrap)
+        self.periodic_window = (select_periodic_window(data) if periodic_window is None else
+                                copy.deepcopy(periodic_window))
         self.training_window_starts = tuple(self.windows)
         self.sampled_window_starts = []
         self.seed, self.num_agents = seed, 5
@@ -121,26 +118,18 @@ class CascadeReservoirRunner(OnPolicyHARunner):
                 self.training_sampler.batches_consumed or
                 tuple(self.training_sampler.window_starts) != self.training_window_starts):
             raise ValueError('Training sampling plan does not match this runner configuration')
-        self.fixed_order = args['algo']['fixed_order']
-        self.action_aggregation = 'prod'
         self.device = torch.device('cpu')
         torch.set_num_threads(positive_integer(args['device']['torch_threads'], 'torch_threads'))
         random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
         torch.use_deterministic_algorithms(True)
         self.reward_settings = reward_settings(physical_config)
-        if self.credit_assignment == 'mixed_gae':
-            self.critic_reward_layout = 'mixed_by_reservoir'
-            self.actor_value_channels = tuple(range(self.num_agents))
-            self.critic_output_dim = self.num_agents
-        else:
-            self.critic_output_dim = 1
         self.value_normalizer = ValueNorm(self.critic_output_dim, device=self.device) if args['train']['use_valuenorm'] else None
         self.envs = [episode_environment(data, physical_config,
             self.windows[self.training_window_starts[0]], self.length, self.action_bins)]
         env = self.envs[0]
         network_args = {**args['model'], **args['algo'], 'critic_output_dim': self.critic_output_dim}
-        self.actor = [HAPPO(network_args, observation_space, action_space, self.device)
-                      for observation_space, action_space in zip(env.observation_space, env.action_space)]
+        self.actor = [HAPPO(network_args, obs, action, self.device)
+                      for obs, action in zip(env.observation_space, env.action_space)]
         self.critic = VCritic(network_args, env.share_observation_space[0], self.device)
         self._allocate_buffers()
         self.training_steps = self.update_count = self.collected_training_steps = 0
@@ -167,16 +156,9 @@ class CascadeReservoirRunner(OnPolicyHARunner):
         if self.checkpoint_interval and self.checkpoint_dir is None:
             raise ValueError('checkpoint_interval requires checkpoint output')
         self.checkpoint_history = []
-        if not isinstance(correctness_enabled, bool):
-            raise ValueError('correctness_enabled must be a boolean')
-        self.correctness_enabled = correctness_enabled
-        self.correctness_update_history = []
-        self.correctness_trajectory = None
-        self.operation_trajectory = None
         self.final_evaluation_daily_series = None
-        self.correctness_final_update = None
         self.diagnostics_enabled = bool(args['experiment'].get('diagnostics', False) or
-                                        trajectory_log is not None or correctness_enabled)
+                                        trajectory_log is not None)
         self.parallel_envs = None
         self.worker_pids = []
 
@@ -193,55 +175,41 @@ class CascadeReservoirRunner(OnPolicyHARunner):
 
     def _progress_return(self, record=None):
         """Display the actual learning objective rather than legacy accounting."""
+        global_value = self.objective['advantage_source'] == 'common_system'
+        episode_field = 'episode_system_reward' if global_value else 'episode_mixed_rewards'
         if record is None:
-            if self.critic_reward_layout == 'shared_team':
-                return self.last_reward_metrics.get('episode_system_reward')
-            rewards = [row['learning_rewards']['episode_mixed_rewards']
+            rewards = [row['learning_rewards'][episode_field]
                        for row in self.episode_history[-self.n_envs:]]
             return float(np.mean(rewards)) if rewards else None
-        if self.critic_reward_layout == 'shared_team':
-            return record.get('system_evaluator_return', record.get('episode_system_reward'))
-        values = record.get('mixed_evaluator_returns', record.get('episode_mixed_rewards'))
+        evaluation_field = 'system_evaluator_return' if global_value else 'mixed_evaluator_returns'
+        values = record.get(evaluation_field, record.get(episode_field))
         return None if values is None else float(np.mean(values))
 
     @staticmethod
     def _progress_number(value, precision=6):
         return 'unavailable' if value is None else format(value, '.'+str(precision)+'f')
 
-    def _critic_rewards(self, transitions):
-        """Select learning rewards without changing physical/accounting rewards."""
-        if self.critic_reward_layout == 'shared_team':
-            # system_reward counts the global component once, unlike summing
-            # the five individual mixed rewards.
-            return np.asarray([[row['system_reward']] for row in transitions], dtype=np.float32)
-        return np.asarray([row['mixed_rewards'] for row in transitions], dtype=np.float32)
+    def _labeled_progress_return(self, record=None):
+        label = ('discounted_system_return' if self.objective['advantage_source'] == 'common_system'
+                 else 'discounted_mean_mixed_return')
+        return label+'='+self._progress_number(self._progress_return(record))
+
 
     def _learning_reward_metadata(self):
         """Describe the actual policy target alongside preserved accounting fields."""
-        team = self.critic_reward_layout == 'shared_team'
-        metadata = dict(algorithm=self.algorithm_name,
+        algo = self.algo_args['algo']
+        global_actor = self.objective['advantage_source'] == 'common_system'
+        return dict(algorithm=self.algorithm_name,
             critic_reward_layout=self.critic_reward_layout,
             actor_value_channels=list(self.actor_value_channels),
-            advantage_source='shared_team' if team else 'individual_mixed',
-            actor_reward_sources=(['system_reward']*len(self.actor_value_channels) if team else
-                                  ['mixed_rewards[{}]'.format(i) for i in self.actor_value_channels]),
-            advantage_estimator='gae' if self.algo_args['algo'].get('use_gae', True) else 'discounted_return',
-            advantage_normalization=('once_over_common_rollout_rows' if team else
-                'per_reservoir_over_common_rollout_rows'),
-            actor_reward_definition=SYSTEM_REWARD_DEFINITION if team else ACTOR_REWARD_DEFINITION,
-            mixed_reward_definition=ACTOR_REWARD_DEFINITION)
-        if not team:
-            metadata['actor_advantages'] = 'own mixed-return GAE per reservoir; one value output per channel'
-        if getattr(self, 'credit_assignment', 'team_gae') == 'counterfactual':
-            metadata.update(happo_credit_assignment='counterfactual',
-                advantage_source='counterfactual_shared_team',
-                advantage_estimator='one_step_counterfactual',
-                critic_target_estimator='gae' if self.algo_args['algo'].get('use_gae', True) else 'discounted_return',
-                advantage_normalization='common_controllable_rms_without_centering',
-                counterfactual_definition='Q(selected joint command) - sum(pi_old_i(k|obs_i) * Q(k, other original commands))',
-                counterfactual_q='exact current system reward + gamma * frozen denormalized team V(next state)',
-                counterfactual_limitation='model-assisted one-step estimate; continuation critic can misrank future water value')
-        return metadata
+            actor_advantage_channels=list(self.actor_advantage_channels),
+            advantage_source=self.objective['advantage_source'],
+            actor_reward_sources=(['system_reward'] if global_actor else ['mixed_reward']) * self.num_agents,
+            advantage_estimator='gae' if algo.get('use_gae', True) else 'discounted_return',
+            advantage_normalization=self.objective['normalization'],
+            actor_reward_definition=(SYSTEM_REWARD_DEFINITION if global_actor else ACTOR_REWARD_DEFINITION),
+            mixed_reward_definition=ACTOR_REWARD_DEFINITION,
+            actor_advantages=('common system-return advantage for all reservoirs' if global_actor else 'own mixed-return advantage'))
 
     def _annotate_learning_rewards(self, record):
         """Add provenance to one runtime record and its learning/window summaries."""
@@ -262,7 +230,7 @@ class CascadeReservoirRunner(OnPolicyHARunner):
 
     def _make_training_sampler(self, episodes):
         return TrainingWindowSampler(self.data, self.length, episodes, self.n_envs,
-                                     self.seed, mode=self.window_sampling_mode)
+                                     self.seed, mode=self.window_sampling_mode, require_successor=self.partial_episode_bootstrap)
 
     def training_coverage_summary(self):
         return self.training_sampler.coverage_summary(self.sampled_window_starts)
@@ -274,6 +242,9 @@ class CascadeReservoirRunner(OnPolicyHARunner):
         self.critic_buffer = OnPolicyCriticBufferEP(
             {**args["train"], **args["model"], **args["algo"],
              'critic_output_dim': self.critic_output_dim}, env.share_observation_space[0])
+        self.actor_rewards = self.critic_buffer.rewards
+        if self.shared_v_per_a:
+            self.actor_rewards = np.empty((*self.actor_rewards.shape[:2], self.num_agents), dtype=np.float32)
         for actor in self.actor:
             actor.actor_num_mini_batch = args["algo"]["actor_num_mini_batch"]
         self.critic.critic_num_mini_batch = args["algo"]["critic_num_mini_batch"]
@@ -311,16 +282,6 @@ class CascadeReservoirRunner(OnPolicyHARunner):
                 self.action_bins, self.length, self.n_envs, self.algo_args['algo']['gamma'],
                 self.algo_args['algo']['gae_lambda'], self.seed)
         ids = list(range(self.episode_attempts+1, self.episode_attempts+self.n_envs+1))
-        use_counterfactual = getattr(self, 'credit_assignment', 'team_gae') == 'counterfactual'
-        self.counterfactual_credit = self.counterfactual_advantages = None
-        if use_counterfactual:
-            shape = (self.length, self.n_envs, self.num_agents)
-            self.counterfactual_context = {name:np.empty(shape, dtype=np.float64) for name in
-                ('storage_start', 'external', 'storage_lower', 'storage_upper', 'controls')}
-            self.counterfactual_context['actions'] = np.empty(shape, dtype=np.int64)
-            self.counterfactual_context['dates'] = np.empty(shape[:2], dtype=object)
-            self.counterfactual_context['episode_ids'] = ids
-            self.counterfactual_probabilities = np.empty(shape+(self.action_bins,), dtype=np.float32)
         if self.trajectory_log is not None:
             self.trajectory_log.begin_batch(seed=self.seed, update=self.update_count+1,
                 episode_ids=ids, window_starts=years, source_years=self.batch_source_years)
@@ -343,21 +304,10 @@ class CascadeReservoirRunner(OnPolicyHARunner):
                 for i, b in enumerate(self.actor_buffer):
                     action, log_prob = self.actor[i].get_actions(b.obs[t])
                     actions.append(_t2n(action)); log_probs.append(_t2n(log_prob))
-                    if use_counterfactual:
-                        _, _, distribution = self.actor[i].evaluate_actions(
-                            b.obs[t], action, return_entropy_per_sample=True)
-                        self.counterfactual_probabilities[t,:,i] = _t2n(distribution.probs)
                 values = self.critic.get_values(cb.share_obs[t])
                 results = self.parallel_envs.step(np.stack(actions, axis=1))
                 self._log_collected_steps(list(enumerate(results)), ids, t)
                 transitions = [r['transition'] for r in results]
-                if use_counterfactual:
-                    context = self.counterfactual_context
-                    for name, source in (('storage_start','storage_start'), ('external','external'),
-                        ('storage_lower','storage_lower_m3'), ('storage_upper','storage_upper_m3'),
-                        ('controls','controls'), ('actions','sampled_actions')):
-                        context[name][t] = np.stack([row[source] for row in transitions])
-                    context['dates'][t] = [row['date'] for row in transitions]
                 if self.trajectory_log is not None:
                     self.trajectory_log.capture(t, transitions)
                 done = np.array([r['done'] for r in results])
@@ -369,12 +319,21 @@ class CascadeReservoirRunner(OnPolicyHARunner):
                 effective_actions = np.stack([r['actions'] for r in transitions])
                 next_masks = (~done).astype(np.float32)[:, None]
                 for i, b in enumerate(self.actor_buffer):
-                    lp = np.where(controls[:, i:i+1] > 0, log_probs[i], 0.)
-                    b.insert(obs[:, i], effective_actions[:, i:i+1], lp, next_masks,
+                    # Even a fixed physical release has a command-dependent correction cost.
+                    b.insert(obs[:, i], effective_actions[:, i:i+1], log_probs[i], next_masks,
                              np.ones((self.n_envs, 1), dtype=np.float32))
-                    b.active_masks[t] = controls[:, i:i+1]
-                cb.insert(state, _t2n(values), self._critic_rewards(transitions),
-                    next_masks, np.ones_like(next_masks))
+                    b.active_masks[t] = 1.
+                if self.critic_output_dim == 1:
+                    rewards = np.asarray([[row['system_reward']] for row in transitions], dtype=np.float32)
+                else:
+                    rewards = np.asarray([row['mixed_rewards'] for row in transitions], dtype=np.float32)
+                if self.shared_v_per_a:
+                    mixed = np.stack([row['mixed_rewards'] for row in transitions])
+                    if mixed.shape != (self.n_envs, self.num_agents):
+                        raise ValueError('Expected one mixed reward per environment and reservoir')
+                    self.actor_rewards[t] = mixed
+                cb.insert(state, _t2n(values), rewards, next_masks, np.ones_like(next_masks),
+                          truncated=np.asarray([r['truncated'] for r in results])[:, None])
                 forced += int((controls == 0).sum())
                 largest_residual = max(largest_residual,
                     max(float(np.abs(r['residual']).max()) for r in transitions))
@@ -406,7 +365,7 @@ class CascadeReservoirRunner(OnPolicyHARunner):
             record.update(parallel_env_index=lane, parallel_envs=self.n_envs,
                 episodes_per_update=self.n_envs, collecting_for_update=self.update_count+1,
                 policy_updates_completed=self.update_count, training_steps=self.collected_training_steps,
-                ppo_epochs_max=self.requested_args['algo']['ppo_epoch'])
+                ppo_epochs_max=self.algo_args['algo']['ppo_epoch'])
             self._annotate_learning_rewards(record)
             self.episode_history.append(record)
             self._log_record(record)
@@ -423,8 +382,6 @@ class CascadeReservoirRunner(OnPolicyHARunner):
             batch_total_days=self.length*self.n_envs, batch_unique_window_count=len(set(years)),
             forced_fraction=forced/(self.length*self.n_envs*5), max_balance_residual_m3=largest_residual)
         self.compute()
-        if use_counterfactual:
-            self._compute_counterfactual_credit()
         predictions = cb.value_preds[:-1]
         if self.value_normalizer is not None:
             predictions = self.value_normalizer.denormalize(predictions)
@@ -433,45 +390,11 @@ class CascadeReservoirRunner(OnPolicyHARunner):
             value_prediction_mean=float(predictions.mean()),
             gae_target_rmse=float(np.sqrt(np.mean((targets-predictions)**2))),
             gae_target_explained_variance=float(1.-np.var(targets-predictions)/max(float(np.var(targets)),1e-8)))
-        if self.critic_reward_layout == 'mixed_by_reservoir':
-            self.last_rollout.update(
-                gae_target_mean_by_reservoir=targets.mean(axis=(0, 1)).tolist(),
-                value_prediction_mean_by_reservoir=predictions.mean(axis=(0, 1)).tolist(),
-                gae_target_rmse_by_reservoir=np.sqrt(
-                    np.mean((targets-predictions)**2, axis=(0, 1))).tolist())
-
-
-    @torch.no_grad()
-    def _compute_counterfactual_credit(self):
-        """Freeze every actor credit before any policy or ValueNorm update."""
-        from harl.envs.cascade_reservoir.counterfactual_credit import compute_counterfactual_credit
-        started = time.monotonic()
-        env, cb = self.envs[0], self.critic_buffer
-        credit = compute_counterfactual_credit(env.physics, env.operation_reward,
-            self.critic.get_values, self.value_normalizer, self.counterfactual_context,
-            cb.share_obs[1:], self.counterfactual_probabilities, cb.masks[1:],
-            cb.gamma, batch_size=self.counterfactual_batch_size,
-            observation_data=self.data)
-        next_values = cb.value_preds[1:]
-        if self.value_normalizer is not None:
-            next_values = self.value_normalizer.denormalize(next_values)
-        actual_q = cb.rewards[...,0] + cb.gamma*cb.masks[1:,:,0]*next_values[...,0]
-        difference = np.abs(credit['q_actual']-actual_q[...,None])
-        if not np.allclose(credit['q_actual'], actual_q[...,None], rtol=1e-4, atol=2e-3):
-            raise AssertionError('Counterfactual selected-command Q disagrees with the actual rollout')
-        credit['summary'].update(actual_q_reconciliation_max_abs=float(difference.max()),
-                                 computation_seconds=time.monotonic()-started)
-        self.counterfactual_credit = credit
-        self.counterfactual_advantages = credit['normalized_advantages'].copy()
-        self.last_rollout.update(counterfactual_seconds=credit['summary']['computation_seconds'],
-            counterfactual_raw_advantage_mean=float(credit['raw_advantages'].mean()),
-            counterfactual_advantage_scale=float(credit['advantage_scale']))
-        self._log_record(dict(record_type='counterfactual_credit', seed=self.seed,
-            update=self.update_count+1, training_steps=self.collected_training_steps,
-            **credit['summary']))
-        if self.counterfactual_log is not None:
-            self.counterfactual_log.write_batch(self)
-
+        self.last_rollout.update(
+            gae_target_mean_by_reservoir=targets.mean(axis=(0, 1)).tolist(),
+            value_prediction_mean_by_reservoir=predictions.mean(axis=(0, 1)).tolist(),
+            gae_target_rmse_by_reservoir=np.sqrt(
+                np.mean((targets-predictions)**2, axis=(0, 1))).tolist())
 
     def run(self, episodes, log_interval=1):
         episodes = positive_integer(episodes, 'episodes')
@@ -484,14 +407,23 @@ class CascadeReservoirRunner(OnPolicyHARunner):
         if self.training_sampler.episodes != episodes:
             self.training_sampler = self._make_training_sampler(episodes)
         updates = episodes//self.n_envs
-        self.correctness_final_update = updates
         self._console_total_updates = updates
-        self._console_log_interval = log_interval
         print('seed={} phase=training-start episodes=0/{} updates=0/{}'.format(
             self.seed, episodes, updates), flush=True)
         try:
             self._log_record(dict(self.training_sampler.metadata(), record_type='training_sampling_plan'))
+            if self.episode_log is not None:
+                from harl.envs.cascade_reservoir.checkpoint import model_parameter_hash
+                actor_counts = [sum(p.numel() for p in agent.actor.parameters() if p.requires_grad)
+                                for agent in self.actor]
+                critic_count = sum(p.numel() for p in self.critic.critic.parameters() if p.requires_grad)
+                self._log_record(dict(record_type='initial_policy', seed=self.seed, update=0,
+                    actor_trainable_parameters=actor_counts, critic_trainable_parameters=critic_count,
+                    total_trainable_parameters=sum(actor_counts)+critic_count,
+                    actor_sha256=[model_parameter_hash(actor.actor) for actor in self.actor],
+                    critic_sha256=model_parameter_hash(self.critic.critic)))
             self.periodic_evaluation()
+            self._save_round_actor()
             for k in range(1, updates+1):
                 if self.algo_args['train']['use_linear_lr_decay']:
                     for actor in self.actor:
@@ -507,8 +439,7 @@ class CascadeReservoirRunner(OnPolicyHARunner):
                 self.update_count += 1
                 self.training_steps += self.length*self.n_envs
                 if self.trajectory_log is not None:
-                    trajectory_summary = self.trajectory_log.write_batch(self, diagnostic_before,
-                        {i: buffer.factor for i, buffer in enumerate(self.actor_buffer)})
+                    trajectory_summary = self.trajectory_log.write_batch(self, diagnostic_before)
                     self._log_record(dict(trajectory_summary, record_type='trajectory_diagnostics',
                                      seed=self.seed, update=self.update_count))
                 row = dict(seed=self.seed, update=self.update_count, training_steps=self.training_steps,
@@ -519,12 +450,19 @@ class CascadeReservoirRunner(OnPolicyHARunner):
                 if not all(np.isfinite(np.asarray(value)).all() for value in row.values()):
                     raise FloatingPointError('Non-finite training diagnostics')
                 self.training_history.append(row)
-                optimization_keys = ('optimizer_steps','ratio_samples','ppo_epochs_completed')
+                optimization_keys = ('optimizer_steps','ratio_samples','ppo_epochs_completed','update_position',
+                                     'prefix_factor_min','prefix_factor_max','factor_min','factor_max')
                 self._log_record(dict(record_type='training_update', seed=self.seed, update=self.update_count,
                     episode=self.completed_episodes, training_steps=self.training_steps,
                     window_start_years=self.batch_window_starts, source_years_by_episode=self.batch_source_years,
                     episode_lengths=self.batch_episode_lengths, episode_horizon_days=self.length,
-                    parallel_envs=self.n_envs, ppo_epochs_max=self.requested_args['algo']['ppo_epoch'],
+                    parallel_envs=self.n_envs, ppo_epochs_max=self.algo_args['algo']['ppo_epoch'],
+                    actor_optimization_scope='one entry per independent reservoir optimizer',
+                    action_violation_rate=self.last_reward_metrics['action_violation_rate'],
+                    discounted_system_return_mean=self.last_reward_metrics['episode_system_reward'],
+                    discounted_mean_mixed_return=float(np.mean([record['learning_rewards']['episode_mixed_rewards']
+                        for record in self.episode_history[-self.n_envs:]])),
+                    episode_reward_mean_basis='discounted legacy team reward',
                     actor_optimization=[{key:float(info[key]) for key in optimization_keys if key in info}
                         for info in actor_info], episode_reward_mean=self.last_reward_metrics['episode_reward'],
                     episode_generation_TWh_mean=self.last_rollout['episode_energy_TWh'],
@@ -537,24 +475,18 @@ class CascadeReservoirRunner(OnPolicyHARunner):
                         actor_row['surrogate'] = {key:float(value) for key,value in info.items()
                             if key.startswith(('clipped_surrogate_','unclipped_surrogate_',
                                                'weighted_entropy_','regularized_objective_'))}
+                    report['actor_update_scope'] = 'per-reservoir optimizers and prefix-factor-weighted surrogates'
                     self.diagnostics_history.append(report)
-                    if self.correctness_enabled:
-                        from harl.envs.cascade_reservoir.correctness_diagnostics import critic_quality_summary
-                        evidence = copy.deepcopy(self.last_correctness_happo)
-                        evidence['learning_metrics'] = copy.deepcopy(report['actors'])
-                        evidence['critic_quality'] = critic_quality_summary(report)
-                        self.correctness_update_history.append(evidence)
-                        self._log_record(dict(evidence, record_type='correctness_happo_update', seed=self.seed))
                     self._log_record(dict(report,record_type='training_diagnostics',seed=self.seed))
                     if self.verbose_console and (k % log_interval == 0 or k == updates):
                         print_update_window(self,min(log_interval,k))
                 if k % log_interval == 0 or k == updates:
-                    print('seed={} phase=training update={}/{} episodes={}/{} steps={} return={} generation={:.3f} TWh elapsed={:.0f}s'.format(
+                    print('seed={} phase=training update={}/{} episodes={}/{} steps={} {} generation={:.3f} TWh elapsed={:.0f}s'.format(
                         self.seed,k,updates,self.completed_episodes,episodes,self.training_steps,
-                        self._progress_number(self._progress_return()),
+                        self._labeled_progress_return(),
                         self.last_rollout['episode_energy_TWh'],time.monotonic()-self.started),flush=True)
-                if k % self.eval_interval == 0 or k == updates:
-                    self.periodic_evaluation()
+                self.periodic_evaluation()
+                self._save_round_actor()
                 if self.checkpoint_dir is not None and (k == updates or
                         (self.checkpoint_interval and k % self.checkpoint_interval == 0)):
                     from harl.envs.cascade_reservoir.checkpoint import save_checkpoint
@@ -570,36 +502,21 @@ class CascadeReservoirRunner(OnPolicyHARunner):
             self.close()
 
     @torch.no_grad()
+    def _save_round_actor(self):
+        if self.algo_args['experiment'].get('save_round_actors', False):
+            from harl.envs.cascade_reservoir.checkpoint import save_round_actor
+            record = save_round_actor(self)
+            self._log_record(dict(record, record_type='round_actor_checkpoint'))
+
     def periodic_evaluation(self):
-        """Measure this policy on fresh, fixed training scenarios without collection."""
+        """Measure this policy on the fixed evaluation sequence without collection."""
         if (self.periodic_evaluation_history and
                 self.periodic_evaluation_history[-1]['evaluation_round'] == self.update_count):
             raise RuntimeError('This policy update has already been evaluated')
-        options = {}
-        recorder = selected = None
-        if self.correctness_enabled and self.update_count == self.correctness_final_update:
-            from harl.envs.cascade_reservoir.correctness_diagnostics import CorrectnessRecorder
-            selected = self.periodic_windows[1]
-            recorder = CorrectnessRecorder(self.data, self.physical_config, self.seed,
-                max_steps=selected['episode_horizon_days'])
-            recorder.begin_episode(self.completed_episodes, selected['source_years'])
-            options['transition_observers'] = {selected['window_id']: recorder.capture}
         record = evaluate_periodic_policy(self.actor, self.data, self.physical_config,
             seed=self.seed, evaluation_round=self.update_count, training_steps=self.training_steps,
-            windows=self.periodic_windows, gamma=self.algo_args['algo']['gamma'], **options)
-        if recorder is not None:
-            evidence = recorder.finish()
-            result = next(window for window in record['windows'] if window['window_id'] == selected['window_id'])
-            evidence.update(phase='training_evaluation', scenario_id=selected['window_id'],
-                policy_update=self.update_count, expected_steps=selected['episode_horizon_days'],
-                status=result['status'])
-            self.correctness_trajectory = evidence
-            from harl.envs.cascade_reservoir.operation_trajectory import capture_operation_trajectory
-            self.operation_trajectory = capture_operation_trajectory(
-                self.actor, self.data, self.physical_config, seed=self.seed,
-                episode=self.completed_episodes, policy_update=self.update_count,
-                training_steps=self.training_steps, scenario=selected,
-                gamma=self.algo_args['algo']['gamma'])
+            window=self.periodic_window, gamma=self.algo_args['algo']['gamma'],
+            correction_diagnostics=self.correction_diagnostics)
         for window in record.get('windows', []):
             if window.get('status') == 'failed':
                 self._log_ramp_conflicts(
@@ -610,15 +527,18 @@ class CascadeReservoirRunner(OnPolicyHARunner):
         self.periodic_evaluation_history.append(record)
         self._log_record(record)
         total = getattr(self, '_console_total_updates', self.update_count)
-        interval = getattr(self, '_console_log_interval', 1)
-        if self.update_count == 0 or self.update_count == total or self.update_count % interval == 0:
-            ecology = record.get('ecological_flow_violation_rate')
-            print('seed={} phase=evaluation update={}/{} windows={}/{} return={} ecological_violation={}'.format(
-                self.seed, self.update_count, total,
-                record.get('completed_window_count', record.get('successful_window_count', 0)),
-                record.get('window_count', len(self.periodic_windows)),
-                self._progress_number(self._progress_return(record)),
-                'unavailable' if ecology is None else '{:.2f}%'.format(100.*ecology)), flush=True)
+        rates = []
+        for label, metric in (('ecological_violation', 'ecological_flow_violation_rate'),
+                              ('guaranteed_output_violation', 'guaranteed_output_violation_rate'),
+                              ('navigation_flow_violation', 'navigation_flow_violation_rate'),
+                              ('action_correction_violation', 'action_violation_rate')):
+            rate = record[metric]
+            rates.append(label+'='+('unavailable' if rate is None else format(rate, '.2%')))
+        print('seed={} phase=evaluation update={}/{} windows={}/{} {} {}'.format(
+            self.seed, self.update_count, total,
+            record.get('completed_window_count', record.get('successful_window_count', 0)),
+            record['window_count'], self._labeled_progress_return(record),
+            ' '.join(rates)), flush=True)
         return record
 
     def evaluation_policy_metadata(self):
@@ -629,20 +549,26 @@ class CascadeReservoirRunner(OnPolicyHARunner):
                     value_normalization_update=value_normalization_update_schedule(
                         self.value_normalizer is not None))
 
-    def final_evaluation(self):
+    def final_evaluation(self, *, transition_observer=None):
         metadata = self.evaluation_policy_metadata()
         years = list(self.data.evaluation_years)
         modes = [actor.actor.training for actor in self.actor]
         from harl.envs.cascade_reservoir.daily_change_diagnostics import DailyChangeRecorder
         daily_recorder = DailyChangeRecorder(self.seed)
         self.final_evaluation_daily_series = None
+
+        def capture(transition):
+            daily_recorder.capture(transition)
+            if transition_observer is not None:
+                transition_observer(transition)
+
         print('seed={} phase=held-out-evaluation status=running'.format(self.seed), flush=True)
         try:
             with torch.random.fork_rng(devices=[]):
                 row = evaluate_policy(self.actor,self.data,self.physical_config,seed=self.seed,
                     episode=self.completed_episodes,training_steps=self.training_steps,diagnostics=True,
                     gamma=self.algo_args['algo']['gamma'],source_years=years,episode_days=self.length,
-                    step_log=self.step_log,transition_observer=daily_recorder.capture)
+                    step_log=self.step_log,transition_observer=capture)
         except InfeasibleCascade as exc:
             progress = getattr(exc, 'evaluation_progress', {})
             ramp_conflicts = conflicts_from_exception(exc)
@@ -673,6 +599,6 @@ class CascadeReservoirRunner(OnPolicyHARunner):
             if daily_recorder.dates else None)
         self._annotate_learning_rewards(row)
         self._log_record(row)
-        print('seed={} phase=held-out-evaluation status=completed return={}'.format(
-            self.seed, self._progress_number(self._progress_return(row))), flush=True)
+        print('seed={} phase=held-out-evaluation status=completed {}'.format(
+            self.seed, self._labeled_progress_return(row)), flush=True)
         return [row]

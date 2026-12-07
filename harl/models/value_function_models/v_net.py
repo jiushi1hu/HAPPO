@@ -50,3 +50,18 @@ class VNet(nn.Module):
         values = self.v_out(critic_features)
 
         return values
+
+
+class ReservoirCritics(nn.ModuleList):
+    """Independent scalar critics on the same centralized state, in reservoir order."""
+
+    def forward(self, cent_obs):
+        return torch.cat([critic(cent_obs) for critic in self], dim=-1)
+
+
+def build_critic(args, cent_obs_space, device=torch.device("cpu")):
+    if args.get("critic_mode") == "per_reservoir":
+        count = args["critic_output_dim"]
+        scalar_args = dict(args, critic_output_dim=1)
+        return ReservoirCritics(VNet(scalar_args, cent_obs_space, device) for _ in range(count))
+    return VNet(args, cent_obs_space, device)

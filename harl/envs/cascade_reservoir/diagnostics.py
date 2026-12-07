@@ -3,6 +3,8 @@ import json
 import numpy as np
 import torch
 
+from harl.envs.cascade_reservoir.reward import PENALTY_TERMS
+
 
 def require_finite(name, value):
     if not np.isfinite(value).all():
@@ -51,8 +53,8 @@ def fit_metrics(target, prediction):
 def monte_carlo_returns(rewards, masks, gamma):
     """Realized discounted reward-to-go, with no critic bootstrap.
 
-    The calendar rollout ends at a true terminal state. Masks also keep an
-    internal terminal boundary from leaking rewards into the preceding episode.
+    Only rewards observed inside this window enter the reference, including
+    when the learning target bootstraps at its cutoff. Masks stop at resets.
     """
     rewards = np.asarray(rewards, dtype=np.float64)
     masks = np.asarray(masks, dtype=np.float64)
@@ -91,15 +93,15 @@ def before_update(runner):
         prediction = runner.value_normalizer.denormalize(prediction)
         next_prediction = runner.value_normalizer.denormalize(next_prediction)
     mc = monte_carlo_returns(cb.rewards, cb.masks, cb.gamma)
-    result = dict(mc=mc, prediction=prediction, next_prediction=next_prediction,
+    result = dict(collection_policy_update=runner.update_count,
+                actor_raw=runner.raw_actor_advantages(),
+                actor_mc=(monte_carlo_returns(runner.actor_rewards, cb.masks, cb.gamma)
+                          if runner.shared_v_per_a else mc),
+                mc=mc, prediction=prediction, next_prediction=next_prediction,
                 gae_targets=cb.returns[:-1].copy(),
                 actor_parameters=[parameter_snapshot(a.actor) for a in runner.actor],
                 critic_parameters=parameter_snapshot(runner.critic.critic),
                 distributions=[actor_distribution(a,b) for a,b in zip(runner.actor, runner.actor_buffer)])
-    credit = getattr(runner, 'counterfactual_credit', None)
-    if credit is not None:
-        result['counterfactual_credit'] = {key:credit[key].copy() for key in
-            ('raw_advantages','normalized_advantages','q_actual','baseline')}
     return result
 
 
@@ -108,11 +110,8 @@ def after_update(runner, before):
     cb = runner.critic_buffer
     from harl.envs.cascade_reservoir.learning_signal import critic_reward_spec, learning_signal_report
     spec = critic_reward_spec(runner, cb.rewards.shape[-1])
-    fitted = slice(spec['fit_channel'], spec['fit_channel']+1)
-    mc_start = float(before['mc'][0,:,spec['fit_channel']].mean())
-    prediction_start = float(before['prediction'][0,:,spec['fit_channel']].mean())
-    if spec['shared_team'] and 'episode_reward' not in runner.last_reward_metrics:
-        raise ValueError('Shared-team diagnostics require separate legacy episode accounting')
+    mc_start = float(before['mc'][0].mean())
+    prediction_start = float(before['prediction'][0].mean())
     accounting_reward = float(runner.last_reward_metrics.get('episode_reward', mc_start))
     prediction = runner.critic.get_values(
         cb.share_obs[:-1].reshape(-1, cb.share_obs.shape[-1]))
@@ -135,14 +134,14 @@ def after_update(runner, before):
         episode_penalty=runner.last_reward_metrics['episode_penalty'],
         episode_generation_reward=runner.last_reward_metrics['episode_generation_reward'],
         episode_penalty_components={key:runner.last_reward_metrics['episode_penalty_'+key]
-            for key in ('ecological_flow',)},
+            for key in PENALTY_TERMS},
         episode_reward=accounting_reward,
         discounted_episode_reward=accounting_reward,
         episode_energy_TWh=runner.last_rollout['episode_energy_TWh'],
         critic_update=parameter_update(runner.critic.critic, before['critic_parameters']),
-        critic_mc_pre=fit_metrics(before['mc'][..., fitted], before['prediction'][..., fitted]),
-        critic_mc_post=fit_metrics(before['mc'][..., fitted], prediction[..., fitted]),
-        critic_gae_post=fit_metrics(cb.returns[:-1, :, fitted], prediction[..., fitted]),
+        critic_mc_pre=fit_metrics(before['mc'], before['prediction']),
+        critic_mc_post=fit_metrics(before['mc'], prediction),
+        critic_gae_post=fit_metrics(cb.returns[:-1], prediction),
         actors=[])
     result['learning_signal'] = learning_signal_report(runner, before, prediction)
     for i,(actor,buffer,old) in enumerate(zip(runner.actor, runner.actor_buffer,before['distributions'])):
@@ -154,7 +153,10 @@ def after_update(runner, before):
         action = torch.from_numpy(buffer.actions.reshape(-1,1))
         log_ratio = (new.log_probs(action)-old.log_probs(action))[active]
         ratio = log_ratio.exp()
-        kl = torch.distributions.kl_divergence(old,new)[active]
+        # Narrow ordered heads can have finite log probabilities whose exponent
+        # underflows. Both policies use the same stored availability mask.
+        log_difference = (old.logits - new.logits).masked_fill(old.probs == 0, 0.)
+        kl = (old.probs * log_difference).sum(-1)[active]
         grid = torch.linspace(0., 1., new.probs.shape[-1])
         mean = (new.probs[active]*grid).sum(-1, keepdim=True)
         second = (new.probs[active]*grid.square()).sum(-1, keepdim=True)
@@ -164,12 +166,16 @@ def after_update(runner, before):
         require_finite('actor {} ratios'.format(i), ratio.cpu().numpy())
         require_finite('actor {} KL'.format(i), kl.cpu().numpy())
         sampled = action[active]/(new.probs.shape[-1]-1)
+        jump = (old.mode()[active] - new.mode()[active]).abs().float()
+        mean_u = float(mean.mean())
         result['actors'].append(dict(agent=i, active_samples=int(active.sum()),
             **update,
             entropy=float(new.entropy()[active].mean()),
             normalized_entropy=float(new.entropy()[active].mean()/np.log(new.probs.shape[-1])),
             mean_max_action_probability=float(top_two[:,0].mean()),
             mean_top_two_probability_gap=float((top_two[:,0]-top_two[:,1]).mean()),
+            mean_abs_mode_jump_bins=float(jump.mean()),
+            max_mode_jump_bins=int(jump.max()),
             mode_change_fraction=float((old.mode()[active] != new.mode()[active]).float().mean()),
             sampled_action_mean=float(sampled.mean()),
             sampled_action_std=float(sampled.std(unbiased=False)),
@@ -177,9 +183,9 @@ def after_update(runner, before):
             policy_kl=float(kl.mean().clamp(min=0)),
             ratio_min=float(ratio.min()),ratio_max=float(ratio.max()),
             clip_fraction=float(((ratio<1.-actor.clip_param)|(ratio>1.+actor.clip_param)).float().mean()),
-            mean_u=float(mean.mean()),std_u=float(variance.sqrt().mean()),
-            modal_mapping_fraction=float((deterministic**2).mean()),
-            expected_sampled_mapping_fraction=float((mean**2+variance).mean())))
+            mean_u=mean_u,std_u=float(variance.sqrt().mean()),
+            modal_mapping_fraction=float(deterministic.mean()),
+            expected_sampled_mapping_fraction=mean_u))
     return result
 
 
@@ -222,6 +228,4 @@ def print_update_window(runner, window=10):
         summary['last_learning_signal'] = rows[-1]['learning_signal']
     summary['last_training_metrics']={k:v for k,v in training[-1].items()
                                      if k.startswith('actor') or k.startswith('critic_')}
-    summary['happo_factor_min']=min(r['actor{}_factor_min'.format(i)] for r in training for i in range(5))
-    summary['happo_factor_max']=max(r['actor{}_factor_max'.format(i)] for r in training for i in range(5))
     print('DIAG_UPDATE '+json.dumps(summary),flush=True)

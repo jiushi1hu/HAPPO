@@ -1,6 +1,11 @@
 # Physical assumptions; the variable-head table is a sensitivity scenario.
+critic_remaining_horizon: false  # Append remaining decisions / episode length to the critic only.
+partial_episode_bootstrap: false  # Bootstrap training cutoffs from the physical next day.
 head_model: storage_sensitivity  # fixed reproduces the original typical-head model
 reservoir_ids: [WDD, BHT, XLD, XJB, THR]
+observation_normalization: original  # original or bounded
+flow_normalization: baseline  # original mode only: baseline, release_capacity or forecast_zscore
+flow_observation_scale: 1.0  # Features 2, 11, 16; also 3 and 17 in release_capacity mode.
 level_bounds_m:
   WDD: [945, 975]
   BHT: [765, 825]
@@ -11,7 +16,7 @@ efficiency: 0.90
 water_density_kg_m3: 1000.0
 gravity_m_s2: 9.81
 timestep_seconds: 86400.0
-release_mapping: quadratic
+release_mapping: linear
 # Release feasibility propagation. backward = original downstream-to-upstream
 # compatibility pass; forward_local = ablation with each reservoir bounded only
 # by its own storage interval. Both keep every other constraint unchanged.
@@ -40,8 +45,10 @@ daily_level_ramp_limits:
 load_service_requirements: true
 # Applies directly to the source CSV; 1 uses the reference values.
 ecological_flow_scale: 1 #生态流量
-# Requirement-relative shortfalls averaged over each fixed active reservoir set.
+# Relative ecological and output deficits are local; navigation deficits sum system-wide.
 # Unit weights are prespecified tradeoffs, not calibrated or monetary costs.
 reward_penalties:
   enabled: true
   ecological_flow_weight: 1.0
+  guaranteed_output_weight: 1.0
+  navigation_flow_weight: 1.0

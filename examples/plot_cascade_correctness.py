@@ -248,7 +248,9 @@ def _validate_operation_series(run):
             joined_year = (years.index(current.year) == years.index(previous.year)+1 and
                            (previous.month, previous.day) == (12, 31) and
                            (current.month, current.day) == (1, 1))
-            if not ((same_year and (current-previous).days == 1) or joined_year):
+            # Historical outputs may include February 29; new runs skip it.
+            february_join = (previous.month, previous.day, current.month, current.day) == (2, 28, 3, 1)
+            if not ((same_year and ((current-previous).days == 1 or february_join)) or joined_year):
                 raise ValueError('Operation dates must be daily and ordered within annual segments')
         for name in ('levels_end', 'levels_start', 'release'):
             _array(series[name], (count, 5), 'operation '+name)

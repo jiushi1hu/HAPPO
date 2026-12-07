@@ -21,7 +21,7 @@ _VECTOR_FIELDS = (
     'storage_start', 'storage_end', 'levels_start', 'levels_end', 'external',
     'inflow', 'release', 'low', 'high', 'controls', 'power', 'energy', 'turbine',
     'spill', 'net_head_m', 'local_generation_rewards', 'local_reward_penalties',
-    'local_rewards', 'mixed_rewards',
+    'local_rewards', 'mixed_rewards', 'mapping_min', 'mapping_max',
 )
 _SCALAR_REWARDS = ('reward', 'generation_reward', 'reward_penalty', 'global_reward', 'system_reward')
 _VECTOR_REWARDS = ('local_generation_rewards', 'local_reward_penalties', 'local_rewards', 'mixed_rewards')
@@ -208,7 +208,8 @@ class CorrectnessRecorder:
         self.started, self.closed = True, False
         self.result = None
 
-    def _rewards(self, power, release):
+    def _rewards(self, row):
+        power, release = row['power'], row['release']
         shortfall = np.maximum(self.ecology-release, 0.)
         shortfall[shortfall <= 1e-10*np.maximum(self.ecology, 1.)] = 0.
         relative = np.zeros(5)
@@ -218,13 +219,29 @@ class CorrectnessRecorder:
         costs = (self.weight if self.penalties_enabled else 0.)*relative
         local_generation = np.asarray([power[i]/self.power_cap[i] for i in range(5)])
         generation = float(sum(power)/sum(self.power_cap))
-        local = local_generation-costs
         penalty = float(sum(costs)/max(int(np.count_nonzero(self.ecology > 0.)), 1))
-        return dict(generation_reward=generation, global_reward=generation,
+        global_reward = generation
+        settings = self.config.get('reward_penalties', {})
+        for term, requirement, actual in (
+                ('guaranteed_output', self.data.guaranteed_output_mw, power),
+                ('navigation_flow', self.data.navigation_flow_m3s, release)):
+            deficit = np.maximum(requirement-actual, 0.)
+            deficit[deficit <= 1e-10*np.maximum(requirement, 1.)] = 0.
+            relative_cost = np.divide(deficit, requirement, out=np.zeros(5), where=requirement > 0.)
+            relative_cost *= settings.get(term+'_weight', 1.) if self.penalties_enabled else 0.
+            penalty += float(relative_cost.sum()/max(np.count_nonzero(requirement), 1))
+            if term == 'navigation_flow':
+                global_reward -= float(relative_cost.sum())
+            else:
+                costs += relative_cost
+        realized = (release-row['mapping_min'])/(row['mapping_max']-row['mapping_min'])
+        costs += np.maximum(np.abs(row['normalized_actions']-realized)-.03, 0.)
+        local = local_generation-costs
+        return dict(generation_reward=generation, global_reward=global_reward,
             reward_penalty=penalty, reward=generation-penalty,
             local_generation_rewards=local_generation, local_reward_penalties=costs,
-            local_rewards=local, mixed_rewards=.5*local+.5*generation,
-            system_reward=float(.5*sum(local)+.5*generation),
+            local_rewards=local, mixed_rewards=.5*local+.5*global_reward,
+            system_reward=float(.5*sum(local)+.5*global_reward),
             ecological_shortfall_m3s=shortfall, normalized_ecological_shortfall=relative)
 
     def capture(self, transition):
@@ -276,7 +293,7 @@ class CorrectnessRecorder:
         expected_turbine = np.minimum(row['release'], np.minimum(self.turbine_cap, self.power_cap/coefficient))
         expected_power = expected_turbine*coefficient
         expected_energy = row['power']*self.dt/3600.
-        rewards = self._rewards(row['power'], row['release'])
+        rewards = self._rewards(row)
         differences = {name: np.asarray(row[name])-np.asarray(rewards[name])
                        for name in _SCALAR_REWARDS+_VECTOR_REWARDS}
         flags = dict(

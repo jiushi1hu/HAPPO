@@ -4,16 +4,21 @@ import json
 import numpy as np
 from harl.envs.cascade_reservoir.data_loader import IDS
 from harl.envs.cascade_reservoir.storage_accounting import storage_change_summary
-from harl.envs.cascade_reservoir.reward import PENALTY_TERMS, REWARD_AGGREGATION, REWARD_DEFINITION
+from harl.envs.cascade_reservoir.reward import PENALTY_TERMS, REWARD_AGGREGATION, REWARD_DEFINITION, service_requirement_metadata
 
 
+ACTION_FIELDS = ('target_release_m3s', 'actual_release_m3s', 'realized_action',
+                 'correction_magnitude', 'correction_penalty')
 STEP_METRIC_FIELDS = (
     'phase', 'seed', 'episode', 'episode_step', 'date', 'training_steps',
     'reward', 'generation_reward', 'ecological_flow_penalty', 'generation_MWh',
     'ecological_flow_shortfall_m3s', 'ecological_flow_deficit_m3',
+    'guaranteed_output_penalty', 'guaranteed_output_shortfall_mw', 'guaranteed_output_deficit_mwh',
+    'navigation_flow_penalty', 'navigation_flow_shortfall_m3s', 'navigation_flow_deficit_m3',
+    'action_violation_rate', *(f'{reservoir}_{key}' for reservoir in IDS for key in ACTION_FIELDS),
 )
 _STEP_VALUE_FIELDS = STEP_METRIC_FIELDS[6:]
-_OPTIONAL_STEP_FIELDS = ('ecological_flow_shortfall_m3s', 'ecological_flow_deficit_m3')
+_OPTIONAL_STEP_FIELDS = ('navigation_flow_shortfall_m3s', 'navigation_flow_deficit_m3', 'ecological_flow_shortfall_m3s', 'ecological_flow_deficit_m3', 'guaranteed_output_shortfall_mw', 'guaranteed_output_deficit_mwh')
 
 
 def _step_integer(value, name, minimum=0):
@@ -44,13 +49,13 @@ def step_record(transition, *, seed, episode, episode_step, phase, training_step
     """Key team metrics for one executed day, without a physical trajectory.
 
     Reward and weighted penalty components retain the legacy undiscounted team
-    metric. Episode summaries record the shared system reward and per-reservoir
-    mixed rewards used by the HAPPO credit modes. Generation and physical shortfalls are sums
+    metric. The default critic learns each reservoir's mixed return.
+    Both are recorded separately in episode summaries. Generation and physical shortfalls are sums
     across the five reservoirs. An unavailable service measurement is None;
     a measured zero shortfall remains zero, even with reward penalties disabled.
     Values retain full precision until the CSV writer serializes them.
     """
-    if phase not in ('training', 'evaluation', 'training_evaluation'):
+    if phase not in ('training', 'evaluation', 'training_evaluation', 'validation_evaluation'):
         raise ValueError('Unknown daily log phase: '+str(phase))
     costs = transition.get('reward_penalty_components', {})
     record = dict(phase=phase, seed=_step_integer(seed, 'seed'),
@@ -62,8 +67,19 @@ def step_record(transition, *, seed, episode, episode_step, phase, training_step
                                        'generation_reward'),
         ecological_flow_penalty=_step_number(costs.get('ecological_flow', 0.),
                                              'ecological_flow_penalty'),
+        navigation_flow_penalty=_step_number(costs.get('navigation_flow', 0.), 'navigation_flow_penalty'),
+        guaranteed_output_penalty=_step_number(costs.get('guaranteed_output', 0.), 'guaranteed_output_penalty'),
         generation_MWh=_step_sum(transition['energy'], 'generation_MWh'))
+    record['action_violation_rate'] = float(np.mean(transition['action_violation']))
+    for i, reservoir in enumerate(IDS):
+        for key, source in zip(ACTION_FIELDS, ('target_release', 'release', 'realized_action',
+                                               'correction_magnitude', 'correction_penalty')):
+            record[f'{reservoir}_{key}'] = float(transition[source][i])
     measurements = (
+        ('navigation_flow_shortfall_m3s', 'service_shortfalls', 'navigation_flow'),
+        ('navigation_flow_deficit_m3', 'service_shortfall_integrals', 'navigation_flow'),
+        ('guaranteed_output_shortfall_mw', 'service_shortfalls', 'guaranteed_output'),
+        ('guaranteed_output_deficit_mwh', 'service_shortfall_integrals', 'guaranteed_output'),
         ('ecological_flow_shortfall_m3s', 'service_shortfalls', 'ecological_flow'),
         ('ecological_flow_deficit_m3', 'service_shortfall_integrals', 'ecological_flow'),
     )
@@ -142,6 +158,7 @@ def episode_record(env, rewards, energy_by_reservoir, seed, episode, gamma,
     constraints = episode_constraint_status(completed=completed, physical_feasible=not failed,
         service_shortfalls=rewards.shortfall_summary())
     record = dict(record_type='training_episode', seed=int(seed), episode=int(episode),
+        action_violation_rate=totals['action_violation_rate'],
         window_start_year=int(env.data.dates[env.start].year), **constraints,
         source_years=list(dict.fromkeys(day.year for day in env.data.dates[env.start:env.stop])),
         episode_horizon_days=int(env.stop-env.start),
@@ -158,12 +175,14 @@ def episode_record(env, rewards, energy_by_reservoir, seed, episode, gamma,
         hard_constraint_failed=failed, hard_constraint_failure_rate=float(failed),
         hard_constraint_failure_rate_so_far=failed_episodes/float(episode),
         attempted_episodes=int(episode), failed_episodes_so_far=int(failed_episodes), failure=failure,
-        service_requirements_available=requirements is not None,
+        service_requirements_available=True,
+        ecological_flow_requirements_available=requirements is not None,
         service_shortfalls=rewards.shortfall_summary(),
-        service_requirements=None if requirements is None else requirements.metadata(),
+        service_requirements=service_requirement_metadata(env.data),
         gamma=float(gamma), gae_lambda=float(gae_lambda),
         reward_aggregation=REWARD_AGGREGATION, reward_definition=REWARD_DEFINITION,
         **env.observation_metadata(),
+        **env.observation_clipping_log(),
         reward_penalties=dict(env.reward_settings), reference_energy_MWh=env.physics.reference_energy,
         **storage_change_summary(env.initial_storage, env.storage),
         release_bounds_scope='current_transition')
