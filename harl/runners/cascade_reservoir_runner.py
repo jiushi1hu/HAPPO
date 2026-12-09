@@ -61,6 +61,7 @@ class CascadeReservoirRunner(OnPolicyHARunner):
     """Five independent actors with centralized per-reservoir critics or a shared scalar baseline."""
 
     algorithm_name = 'happo'
+    actor_optimization_scope = 'one entry per independent reservoir optimizer'
 
     def __init__(self, data, physical_config, algo_args, seed, episode_log=None, step_log=None,
                  periodic_window=None, training_sampler=None,
@@ -211,6 +212,9 @@ class CascadeReservoirRunner(OnPolicyHARunner):
             mixed_reward_definition=ACTOR_REWARD_DEFINITION,
             actor_advantages=('common system-return advantage for all reservoirs' if global_actor else 'own mixed-return advantage'))
 
+    def _normalization_schedule(self):
+        return value_normalization_update_schedule(getattr(self, 'value_normalizer', None) is not None)
+
     def _annotate_learning_rewards(self, record):
         """Add provenance to one runtime record and its learning/window summaries."""
         metadata = self._learning_reward_metadata()
@@ -219,8 +223,7 @@ class CascadeReservoirRunner(OnPolicyHARunner):
         record.update(metadata)
         if isinstance(record.get('learning_rewards'), dict):
             record['learning_rewards'].setdefault('run_id', metadata.get('run_id'))
-        record['value_normalization_update'] = value_normalization_update_schedule(
-            getattr(self, 'value_normalizer', None) is not None)
+        record['value_normalization_update'] = self._normalization_schedule()
         if isinstance(record.get('learning_rewards'), dict):
             record['learning_rewards'].update(metadata)
         for window in record.get('windows', ()):
@@ -457,7 +460,7 @@ class CascadeReservoirRunner(OnPolicyHARunner):
                     window_start_years=self.batch_window_starts, source_years_by_episode=self.batch_source_years,
                     episode_lengths=self.batch_episode_lengths, episode_horizon_days=self.length,
                     parallel_envs=self.n_envs, ppo_epochs_max=self.algo_args['algo']['ppo_epoch'],
-                    actor_optimization_scope='one entry per independent reservoir optimizer',
+                    actor_optimization_scope=self.actor_optimization_scope,
                     action_violation_rate=self.last_reward_metrics['action_violation_rate'],
                     discounted_system_return_mean=self.last_reward_metrics['episode_system_reward'],
                     discounted_mean_mixed_return=float(np.mean([record['learning_rewards']['episode_mixed_rewards']
@@ -516,7 +519,8 @@ class CascadeReservoirRunner(OnPolicyHARunner):
         record = evaluate_periodic_policy(self.actor, self.data, self.physical_config,
             seed=self.seed, evaluation_round=self.update_count, training_steps=self.training_steps,
             window=self.periodic_window, gamma=self.algo_args['algo']['gamma'],
-            correction_diagnostics=self.correction_diagnostics)
+            correction_diagnostics=self.correction_diagnostics,
+            step_log=self.step_log if self.physical_config.get('action_constraint_mode') == 'two_stage' else None)
         for window in record.get('windows', []):
             if window.get('status') == 'failed':
                 self._log_ramp_conflicts(
@@ -546,8 +550,7 @@ class CascadeReservoirRunner(OnPolicyHARunner):
             raise RuntimeError('No trained final policy is available')
         return dict(policy_source='final_training_update', policy_episode=self.completed_episodes,
                     policy_training_steps=self.training_steps, policy_update=self.update_count,
-                    value_normalization_update=value_normalization_update_schedule(
-                        self.value_normalizer is not None))
+                    value_normalization_update=self._normalization_schedule())
 
     def final_evaluation(self, *, transition_observer=None):
         metadata = self.evaluation_policy_metadata()

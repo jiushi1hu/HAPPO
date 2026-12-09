@@ -31,6 +31,7 @@ def load_configuration():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--training-backend', choices=('harl', 'di_engine'), default='harl')
     parser.add_argument('--algorithm', choices=('happo',), default='happo',
                         help='Train HAPPO (default)')
     parser.add_argument('--data-dir',type=Path,default=ROOT/'data/cascade_reservoir_new')
@@ -69,6 +70,8 @@ def main(argv=None):
                         help='Bootstrap training cutoffs from the next chronological training state')
     parser.add_argument('--ppo-epochs',type=int,help='Actor optimization epochs per collection round')
     parser.add_argument('--head-model',choices=HEAD_MODELS)
+    parser.add_argument('--action-constraint-mode', choices=('legacy', 'two_stage'),
+                        help='Use the original CSV mapping or physical mapping followed by service projection')
     parser.add_argument('--feasibility-mode',choices=FEASIBILITY_MODES,
                         help='Release feasibility: backward (original downstream-to-upstream propagation) '
                              'or forward_local (ablation without propagation)')
@@ -161,6 +164,8 @@ def main(argv=None):
         algo['ppo_epoch'] = args.ppo_epochs
     if args.head_model is not None:
         physical['head_model'] = args.head_model
+    if args.action_constraint_mode is not None:
+        physical['action_constraint_mode'] = args.action_constraint_mode
     if args.feasibility_mode is not None:
         physical['feasibility_mode'] = args.feasibility_mode
     for name in ('ecological_flow_scale', 'flow_observation_scale'):
@@ -221,6 +226,15 @@ def main(argv=None):
     if args.save_round_actors:
         exp['save_round_actors'] = True
     exp['checkpoint_interval'] = args.checkpoint_interval
+    exp['training_backend'] = args.training_backend
+    if args.training_backend == 'di_engine':
+        if (algo['critic_mode'] != 'per_reservoir' or model['action_distribution'] != 'categorical'
+                or model['action_bins'] != 100 or algo['advantage_normalization'] != 'none'
+                or not train['use_valuenorm'] or not algo['use_gae']):
+            parser.error('di_engine requires per_reservoir critics, categorical 100-bin commands, '
+                         'ValueNorm, GAE and unstandardized advantages')
+        if exp['diagnostics']:
+            parser.error('Frozen-advantage HARL optimizer diagnostics do not describe native epoch-wise GAE')
     data = CascadeData(args.data_dir,physical,exp)
     return run_parallel_experiment(data, physical, config, args)
 

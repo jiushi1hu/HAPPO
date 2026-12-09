@@ -16,6 +16,7 @@ setup(
         "gym>=0.21,<0.27",
         "matplotlib>=3.3",
     ],
+    extras_require={'di_engine': ['DI-engine==0.5.3']},
     classifiers=[
         "License :: OSI Approved :: MIT License",
         "Programming Language :: Python :: 3.8",

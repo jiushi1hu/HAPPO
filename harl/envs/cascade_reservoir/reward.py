@@ -33,12 +33,14 @@ def service_requirement_metadata(data):
                 time_basis="constant_daily_requirement")
 
 
-def reward_metadata(data):
+def reward_metadata(data, config=None):
     return dict(reward_definition=REWARD_DEFINITION,
                 actor_reward_definition=ACTOR_REWARD_DEFINITION,
                 system_reward_definition=SYSTEM_REWARD_DEFINITION,
                 local_global_alpha=LOCAL_GLOBAL_ALPHA,
-                action_mapping='daily_csv_target_clipped_to_physical_interval',
+                action_mapping=('cascade_feasible_target_projected_to_service_bounds'
+                                if (config or {}).get('action_constraint_mode') == 'two_stage'
+                                else 'daily_csv_target_clipped_to_physical_interval'),
                 correction_definition='-max(0, abs(command - realized_action) - 0.03)',
                 service_requirements=service_requirement_metadata(data))
 

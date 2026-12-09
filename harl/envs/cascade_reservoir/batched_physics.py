@@ -80,6 +80,7 @@ def batched_transition(physics, storage, external, actions,
     dispatch = dispatch_release(storage, external, actions, storage_min, storage_max,
                                 data.release_cap, dt, mapping_min=release_bounds[..., 0],
                                 mapping_max=release_bounds[..., 1],
+                                service_projection=physics.service_projection,
                                 feasibility_mode=getattr(physics, 'feasibility_mode',
                                                          DEFAULT_FEASIBILITY_MODE))
     inflow, release = dispatch['inflow'], dispatch['release']

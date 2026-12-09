@@ -1,9 +1,11 @@
 """Daily water balance, chain feasibility and generation with free end storage."""
 import numpy as np
+from harl.envs.cascade_reservoir.service_projection import ServiceProjection
 from harl.envs.cascade_reservoir.data_loader import HEAD_MODELS
 from harl.envs.cascade_reservoir.dispatch_kernel import (
     InfeasibleCascade, dispatch_release, validate_feasibility_mode,
     DEFAULT_FEASIBILITY_MODE)
+
 
 
 class ReservoirPhysics:
@@ -38,6 +40,10 @@ class ReservoirPhysics:
             if not np.allclose(data.head_sensitivity["efficiency"], eta, rtol=0., atol=1e-12):
                 raise ValueError("Head sensitivity efficiency must match the physical configuration")
             self.head_data_status = "assumed_sensitivity_only"
+        self.action_constraint_mode = config.get('action_constraint_mode', 'legacy')
+        if self.action_constraint_mode not in ('legacy', 'two_stage'):
+            raise ValueError('action_constraint_mode must be legacy or two_stage')
+        self.service_projection = ServiceProjection(self) if self.action_constraint_mode == 'two_stage' else None
         self.reference_energy = float(24 * data.power_cap.sum())
 
     def _forebay_levels(self, storage):
@@ -127,7 +133,8 @@ class ReservoirPhysics:
             raise InfeasibleCascade("Starting storage violates operating bounds")
         dispatched = dispatch_release(storage[None], external[None], actions[None],
             storage_min[None], storage_max[None], d.release_cap, self.dt,
-            mapping_min=release_bounds[:, 0], mapping_max=release_bounds[:, 1], feasibility_mode=self.feasibility_mode)
+            mapping_min=release_bounds[:, 0], mapping_max=release_bounds[:, 1], feasibility_mode=self.feasibility_mode,
+            service_projection=self.service_projection)
         def unbatch(value):
             if isinstance(value, dict):
                 return {key:unbatch(item) for key, item in value.items()}

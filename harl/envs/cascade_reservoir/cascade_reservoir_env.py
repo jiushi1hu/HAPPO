@@ -232,7 +232,9 @@ class CascadeReservoirEnv:
                         **(dict(forecast_mean_m3s=self.data.forecast_mean.tolist(),
                                 forecast_scale_m3s=self.data.forecast_std.tolist())
                            if self.flow_normalization == 'forecast_zscore' else {}),
-                        previous_realized_action='previous executed release normalized by its action-date CSV bounds, unclipped; zero at reset',
+                        previous_realized_action=('previous release normalized by its Eq. (3) bounds; zero at reset'
+                            if self.physics.action_constraint_mode == 'two_stage' else
+                            'previous executed release normalized by its action-date CSV bounds, unclipped; zero at reset'),
                         release='actual total release / release capacity',
                         turbine='actual turbine release / turbine capacity',
                         power='actual power / installed capacity',
@@ -263,6 +265,9 @@ class CascadeReservoirEnv:
                 previous_realized_action='a<0: 0.1/(1-8*a); 0<=a<=1: 0.1+0.8*a; a>1: 1-0.1/(1+8*(a-1)); reset a=0',
                 seasonal='calendar sine and cosine', requested_action='normalized discrete action unchanged',
                 flood='June through September indicator', output_limits='[0,1] except seasonal sine/cosine [-1,1]')
+        if self.physics.action_constraint_mode == 'two_stage':
+            metadata['action_constraint_mode'] = 'two_stage'
+            metadata['action_mapping_basis'] = 'cascade_compatible_hard_operating_bounds'
         return metadata
 
     def observation_clipping_log(self):

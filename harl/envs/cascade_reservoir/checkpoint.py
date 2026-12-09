@@ -16,7 +16,8 @@ import torch
 
 from harl.common.advantages import NORMALIZATION_LABELS, SYSTEM_NORMALIZATION_LABELS, advantage_mode, learning_objective
 from harl.common.replay_provenance import validate_replay_sources
-from harl.common.valuenorm import ValueNorm
+from harl.common.valuenorm import DIEngineValueScale, ValueNorm
+from harl.envs.cascade_reservoir.training_metrics import constraint_record, CONSTRAINT_FIELDS
 from harl.envs.cascade_reservoir.data_loader import CascadeData, IDS
 from harl.envs.cascade_reservoir.episodes import episode_environment, positive_integer
 from harl.envs.cascade_reservoir.storage_accounting import storage_change_summary
@@ -29,6 +30,7 @@ from harl.envs.cascade_reservoir.trajectory_diagnostics import (
     ECOLOGICAL_ACTION_DIAGNOSTIC_FIELDS, ecological_action_diagnostics)
 from harl.models.policy_models.stochastic_policy import StochasticPolicy
 from harl.models.value_function_models.v_net import build_critic
+
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -210,7 +212,7 @@ def save_checkpoint(runner, path):
     metadata = _plain(dict(seed=runner.seed, policy_update=runner.update_count, policy_stage='post_update',
         policy_episode=runner.completed_episodes, training_steps=runner.training_steps,
         episode_horizon_days=runner.length, action_bins=runner.action_bins,
-        reservoir_ids=list(IDS), **layout_metadata, **reward_metadata(runner.data),
+        reservoir_ids=list(IDS), **layout_metadata, **reward_metadata(runner.data, runner.physical_config),
         observation=runner.envs[0].observation_metadata(), settings=settings,
         settings_sha256=_digest(settings), data_root=runner.data.root,
         data_hashes=data_hashes, source_hashes=_source_hashes(),
@@ -361,7 +363,8 @@ def load_checkpoint(path, data_root=None):
             critic.requires_grad_(False).eval()
             normalizer = None
             if payload['value_normalizer'] is not None:
-                normalizer = ValueNorm(critic_output_dim)
+                normalizer = (DIEngineValueScale() if args['experiment'].get('training_backend') == 'di_engine'
+                              else ValueNorm(critic_output_dim))
                 normalizer.load_state_dict(payload['value_normalizer'], strict=True)
                 normalizer.requires_grad_(False).eval()
     except (KeyError, TypeError, RuntimeError) as exc:
@@ -373,7 +376,9 @@ class ReplayTraceWriter:
     """Write full-precision, five-row-per-day replay measurements to an open CSV."""
     fields = REPLAY_TRACE_FIELDS
 
-    def __init__(self, stream):
+    def __init__(self, stream, *, two_stage=False):
+        if two_stage:
+            self.fields = self.fields + tuple(key for key in CONSTRAINT_FIELDS if key not in self.fields)
         self.stream = stream
         self.writer = csv.DictWriter(stream, fieldnames=self.fields, lineterminator='\n')
         self.writer.writeheader()
@@ -536,11 +541,15 @@ class FrozenCascadePolicy:
                     guaranteed_output_deficit_mwh=float(integrals['guaranteed_output'][i]),
                     ecological_flow_shortfall_m3s=None if shortfalls is None else float(shortfalls['ecological_flow'][i]),
                     ecological_flow_deficit_m3=None if integrals is None else float(integrals['ecological_flow'][i]))
+                if 'service_intervals_m3s' in transition:
+                    row.update(constraint_record(transition, i))
                 requirements = env.operation_reward.requirements
                 row.update(ecological_action_diagnostics(distribution.probs[0].detach().cpu().numpy(),
                     transition['low'][i], transition['high'][i],
                     None if requirements is None else requirements.ecological_flow_m3s[i],
                         mapping_min=transition['mapping_min'][i], mapping_max=transition['mapping_max'][i],
+                        service_intervals=(transition['service_intervals_m3s'][i]
+                                           if 'service_intervals_m3s' in transition else None),
                     forced_release=transition['release'][i] if not transition['controls'][i] else None))
                 for field, source in (
                     ('storage_start_m3', 'storage_start'), ('storage_end_m3', 'storage_end'),
@@ -589,7 +598,7 @@ class FrozenCascadePolicy:
                 writer.flush()
         used_years = list(dict.fromkeys(d.year for d in env.data.dates))
         totals = metrics.summary(detailed=True)
-        totals.update(reward_metadata(self.data))
+        totals.update(reward_metadata(self.data, self.physical_config))
         totals.update(episode_constraint_status(completed=True, physical_feasible=True,
             service_shortfalls=totals['service_shortfalls']))
         totals['mixed_reward_definition'] = totals['actor_reward_definition']

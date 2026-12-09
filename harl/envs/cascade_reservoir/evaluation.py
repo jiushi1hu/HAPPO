@@ -88,7 +88,7 @@ def episode_constraint_status(*, completed, physical_feasible, service_shortfall
     return dict(completed=bool(completed), physical_feasible=physical_feasible,
         ecological_compliant=ecology, guaranteed_output_compliant=output_compliant, navigation_flow_compliant=navigation_compliant, required_constraints_met=required,
         feasible=physical_feasible, feasible_definition='physical-only alias of physical_feasible',
-        constraint_status_definition='required constraints: completed physical operation; ecological flow, navigation flow and guaranteed output are soft service objectives')
+        constraint_status_definition='required_constraints_met records completion within hard physical limits. Service compliance uses the executed release and output.')
 
 
 class DailyLimitMetrics:
@@ -274,7 +274,7 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
     except InfeasibleCascade as exc:
         _attach_evaluation_progress(exc, env, reward_metrics, energy)
         raise
-    result.update(reward_metrics.summary(detailed=True), **reward_metadata(data),
+    result.update(reward_metrics.summary(detailed=True), **reward_metadata(data, physical_config),
         reward_penalties=env.reward_settings, reward_aggregation=REWARD_AGGREGATION)
     result['annual_metrics'] = annual_metrics
     result['undiscounted_system_reward'] = sum(year['undiscounted_system_return'] for year in annual_metrics)

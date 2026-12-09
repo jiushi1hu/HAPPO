@@ -90,3 +90,14 @@ class ValueNorm(nn.Module):
         out = out.cpu().numpy()
 
         return out
+
+
+class DIEngineValueScale(nn.Module):
+    """Inference view of native HAPPO's shared, uncentered return scale."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer('std', torch.ones(()))
+
+    def denormalize(self, values):
+        return torch.as_tensor(values).detach().cpu().numpy() * self.std.item()

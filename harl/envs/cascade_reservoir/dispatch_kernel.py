@@ -1,5 +1,6 @@
 """Shared scalar/batch release dispatch under current physical constraints."""
 import numpy as np
+from harl.envs.cascade_reservoir.service_projection import project_release
 from harl.envs.cascade_reservoir.data_loader import IDS
 
 
@@ -79,7 +80,8 @@ def release_from_normalized_action(lower, upper, action):
 
 
 def dispatch_release(storage, external, actions, storage_lower, storage_upper,
-                     release_cap, dt, *, mapping_min, mapping_max, feasibility_mode=DEFAULT_FEASIBILITY_MODE):
+                     release_cap, dt, *, mapping_min, mapping_max, feasibility_mode=DEFAULT_FEASIBILITY_MODE,
+                     service_projection=None):
     """Return release dispatch for independent rows, each with five reservoirs.
 
     Inputs are ``(N,5)`` arrays; release_cap may also be a five-vector.
@@ -90,9 +92,12 @@ def dispatch_release(storage, external, actions, storage_lower, storage_upper,
     propagation. ``feasibility_mode='forward_local'`` is the ablation: each
     reservoir is bounded only by its own storage interval and capacity, with
     the resulting upstream release still passed downstream as inflow.
-    Infeasible intervals raise in both modes; nothing is clipped or relaxed.
+    Empty physical intervals raise in both modes. With a service projection,
+    the cascade-compatible hard bounds define the action mapping and its inverse.
     """
     feasibility_mode = validate_feasibility_mode(feasibility_mode)
+    if service_projection is not None and feasibility_mode != 'backward':
+        raise ValueError('two_stage requires backward cascade compatibility; forward_local disables it')
     storage = _matrix(storage, 'Storage')
     shape = storage.shape
     external = _matrix(external, 'External inflow', shape)
@@ -119,17 +124,29 @@ def dispatch_release(storage, external, actions, storage_lower, storage_upper,
         lower, upper = np.zeros_like(storage), cap.copy()
     inflow, release, low, high = [np.empty(shape) for _ in range(4)]
     controls = np.ones(shape, dtype=np.float32)
-    mapping_min = _vectors(mapping_min, 'CSV minimum', shape)
-    mapping_max = _vectors(mapping_max, 'CSV maximum', shape)
-    span = mapping_max - mapping_min
-    if (span <= 0.).any():
-        raise ValueError('Daily action mapping requires a positive range')
-    target = release_from_normalized_action(mapping_min, mapping_max, actions)
+    extra = {}
+    if service_projection is None:
+        mapping_min = _vectors(mapping_min, 'CSV minimum', shape)
+        mapping_max = _vectors(mapping_max, 'CSV maximum', shape)
+        span = mapping_max - mapping_min
+        if (span <= 0.).any():
+            raise ValueError('Daily action mapping requires a positive range')
+        target = release_from_normalized_action(mapping_min, mapping_max, actions)
+    else:
+        mapping_min, mapping_max = low, high
+        target = np.empty(shape)
+        extra = dict(service_intervals_m3s=np.empty(shape, dtype=object),
+                     service_feasible=np.empty(shape, dtype=bool),
+                     guaranteed_output_feasible=np.empty(shape, dtype=bool),
+                     ecological_flow_feasible=np.empty(shape, dtype=bool),
+                     navigation_flow_feasible=np.empty(shape, dtype=bool))
     empty = np.zeros(shape, dtype=bool)
     for i in range(5):
         inflow[:, i] = external[:, i]+(release[:, i-1] if i else 0.)
-        low[:, i] = np.maximum(lower[:, i], inflow[:, i]+(storage[:, i]-storage_upper[:, i])/dt)
-        high[:, i] = np.minimum(upper[:, i], inflow[:, i]+(storage[:, i]-storage_lower[:, i])/dt)
+        storage_floor = inflow[:, i] + (storage[:, i]-storage_upper[:, i])/dt
+        storage_ceiling = inflow[:, i] + (storage[:, i]-storage_lower[:, i])/dt
+        low[:, i] = np.maximum(lower[:, i], storage_floor)
+        high[:, i] = np.minimum(upper[:, i], storage_ceiling)
         if (low[:, i] > high[:, i]+FLOW_TOLERANCE).any():
             failed = (low[:, i] > high[:, i]+FLOW_TOLERANCE)
             empty[failed, i] = True
@@ -142,9 +159,31 @@ def dispatch_release(storage, external, actions, storage_lower, storage_upper,
         collapsed = high[:, i]-low[:, i] <= FLOW_TOLERANCE
         controls[collapsed, i] = 0.
         midpoint = np.clip(.5*(low[:, i]+high[:, i]), 0., cap[:, i])
-        release[:, i] = np.where(low[:, i] > high[:, i], midpoint,
-                                 np.clip(target[:, i], low[:, i], high[:, i]))
-    realized = (release-mapping_min)/span
+        if service_projection is None:
+            release[:, i] = np.where(low[:, i] > high[:, i], midpoint,
+                                     np.clip(target[:, i], low[:, i], high[:, i]))
+        else:
+            # Represent tolerated roundoff inversions by the existing physical midpoint.
+            inverted = low[:, i] > high[:, i]
+            low[inverted, i] = high[inverted, i] = midpoint[inverted]
+            # Eq. (3) uses the full hard interval before applying any service floor.
+            target[:, i] = release_from_normalized_action(mapping_min[:, i], mapping_max[:, i], actions[:, i])
+            for row in range(shape[0]):
+                components, output_ok = service_projection.intervals(
+                    i, storage[row, i], inflow[row, i], low[row, i], high[row, i])
+                extra['service_intervals_m3s'][row, i] = components
+                extra['service_feasible'][row, i] = bool(components)
+                extra['guaranteed_output_feasible'][row, i] = output_ok
+                extra['ecological_flow_feasible'][row, i] = service_projection.ecology[i] <= high[row, i]
+                extra['navigation_flow_feasible'][row, i] = service_projection.navigation[i] <= high[row, i]
+                release[row, i] = project_release(target[row, i], components, low[row, i], high[row, i])
+    if service_projection is None:
+        realized = (release-mapping_min)/span
+    else:
+        # A zero-width physical interval maps every command to its unique release.
+        # Retain the command as its inverse when execution has not changed the target.
+        span = mapping_max-mapping_min
+        realized = np.divide(release-mapping_min, span, out=actions.copy(), where=span > 0)
     magnitude = np.abs(actions-realized)
     return dict(inflow=inflow, release=release, low=low, high=high,
                 mapping_min=mapping_min, mapping_max=mapping_max, target_release=target,
@@ -153,4 +192,4 @@ def dispatch_release(storage, external, actions, storage_lower, storage_upper,
                 controls=controls, actions=actions.copy(), empty_interval=empty,
                 forced_interval=(controls == 0),
                 feasibility_mode=feasibility_mode,
-                physical_low_m3s=low.copy(), physical_high_m3s=high.copy())
+                physical_low_m3s=low.copy(), physical_high_m3s=high.copy(), **extra)

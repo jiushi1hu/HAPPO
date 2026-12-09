@@ -15,7 +15,7 @@ from harl.common.advantages import learning_objective as configured_learning_obj
 from harl.envs.cascade_reservoir.episodes import episode_environment, positive_integer, training_windows
 from harl.envs.cascade_reservoir.periodic_evaluation import (
     PERIODIC_EVALUATION_DAYS, select_periodic_window)
-from harl.envs.cascade_reservoir.training_metrics import log_episode, StepMetricsWriter, STEP_METRIC_FIELDS
+from harl.envs.cascade_reservoir.training_metrics import log_episode, StepMetricsWriter, STEP_METRIC_FIELDS, TWO_STAGE_STEP_FIELDS
 from harl.envs.cascade_reservoir.training_sampler import TrainingWindowSampler, validate_sampling_mode
 from harl.envs.cascade_reservoir.reservoir_physics import InfeasibleCascade
 from harl.envs.cascade_reservoir.trajectory_diagnostics import (
@@ -210,6 +210,15 @@ def check_episode_inputs(data,physical,years,days,bins, *, training_cutoff=False
 
 
 def run_parallel_experiment(data, physical, config, args):
+    backend = config['experiment'].get('training_backend', 'harl')
+    runner_class = CascadeReservoirRunner
+    norm_schedule = value_normalization_update_schedule(config['train']['use_valuenorm'])
+    if backend == 'di_engine':
+        from harl.runners.di_engine_runner import (
+            DI_ENGINE_VERSION, DIEngineReservoirRunner, NORMALIZATION_SCHEDULE, native_policy_class)
+        native_policy_class()  # Check the optional dependency before opening output files.
+        runner_class = DIEngineReservoirRunner
+        norm_schedule = NORMALIZATION_SCHEDULE
     verbose_console = config['experiment'].get('verbose_console', False)
     if not isinstance(verbose_console, bool):
         raise ValueError('verbose_console must be a boolean')
@@ -235,7 +244,11 @@ def run_parallel_experiment(data, physical, config, args):
     if (isinstance(checkpoint_interval,bool) or not isinstance(checkpoint_interval,int) or
             checkpoint_interval < 0 or (checkpoint_interval and not checkpoints_enabled)):
         raise ValueError('checkpoint_interval must be nonnegative and requires checkpoint output when positive')
-    daily_paths=step_metrics_paths(args.episode_log,config['experiment']['seeds'])
+    two_stage = physical.get('action_constraint_mode') == 'two_stage'
+    daily_stem = args.episode_log
+    if two_stage and daily_stem is None:
+        daily_stem = args.plot_output or Path('two_stage')
+    daily_paths=step_metrics_paths(daily_stem,config['experiment']['seeds'])
     trajectory_paths=trajectory_diagnostics_paths(args.episode_log,config['experiment']['seeds'],trajectory_enabled)
     checkpoint_dirs=checkpoint_directories(args.episode_log,config['experiment']['seeds'],checkpoints_enabled)
     figures_only = getattr(args, 'figures_only', False)
@@ -310,8 +323,7 @@ def run_parallel_experiment(data, physical, config, args):
         data_hashes=data.hashes),sort_keys=True,allow_nan=False))
     metadata=dict(record_type='run_configuration',collection_mode='five_year_parallel',
         algorithm=CascadeReservoirRunner.algorithm_name,
-        value_normalization_update=value_normalization_update_schedule(
-            config['train']['use_valuenorm']),
+        training_backend=backend, value_normalization_update=norm_schedule,
         learning_reward_architecture=dict(alpha=0.5,
             actor_reward=learning_objective['reward_formula'],
             local_reward='own power / installed capacity + signed action correction penalty - weighted relative ecological-flow and guaranteed-output deficits; '
@@ -383,11 +395,11 @@ def run_parallel_experiment(data, physical, config, args):
             conflict_logs={str(seed):str(path) for seed,path in
                            ((seed, files['ramp_conflicts_csv'])
                             for seed,files in daily_change_paths_by_seed.items())}),
-        step_logging=dict(enabled=args.episode_log is not None,
-            format='compact_csv_v2',
+        step_logging=dict(enabled=bool(daily_paths),
+            format='two_stage_csv_v2' if two_stage else 'compact_csv_v2',
             record_scope='one row per environment day; team metrics and per-reservoir action correction',
             files={str(seed):str(path.resolve()) for seed,path in daily_paths.items()},
-            columns=list(STEP_METRIC_FIELDS),
+            columns=list(TWO_STAGE_STEP_FIELDS if two_stage else STEP_METRIC_FIELDS),
             episode_step_index='one-based; restarts for each episode',
             daily_reward_discounting='undiscounted; apply gamma**(episode_step-1) for episode totals',
             shortfall_aggregation='physical deficits are summed over the five reservoirs; penalties retain reward weights and means',
@@ -415,6 +427,12 @@ def run_parallel_experiment(data, physical, config, args):
         service_requirements=service_requirement_metadata(data),
         data_hashes=data.hashes,
         source_code_hashes={str(path.relative_to(ROOT)):hashlib.sha256(path.read_bytes()).hexdigest() for path in sources})
+    if backend == 'di_engine':
+        actor_architecture['optimizer_count'] = 1  # Five parameter groups, updated sequentially.
+        metadata['native_learner'] = dict(package='DI-engine', version=DI_ENGINE_VERSION,
+            recompute_adv=True, use_clipped_value_loss=True, agent_order=list(range(5)),
+            value_normalization=norm_schedule, actor_critic_update='both_per_minibatch',
+            initialization='same preinitialized reservoir networks as HARL')
     metadata['comparison_context']=comparison_context
     metadata['actor_architecture']=actor_architecture
     metadata['learning_objective']=learning_objective
@@ -452,14 +470,16 @@ def run_parallel_experiment(data, physical, config, args):
         if args.episode_log is not None:
             args.episode_log.parent.mkdir(parents=True,exist_ok=True)
             stream=outputs.enter_context(args.episode_log.open('x',encoding='utf-8'))
-            daily_writers={seed:StepMetricsWriter(outputs.enter_context(
-                path.open('x',encoding='utf-8',newline=''))) for seed,path in daily_paths.items()}
             trajectory_writers={seed:outputs.enter_context(TrajectoryDiagnosticsWriter(path))
                                 for seed,path in trajectory_paths.items()}
+        if daily_paths:
+            daily_stem.parent.mkdir(parents=True, exist_ok=True)
+            daily_writers={seed:StepMetricsWriter(outputs.enter_context(
+                path.open('x',encoding='utf-8',newline='')), two_stage=two_stage) for seed,path in daily_paths.items()}
         log_episode(metadata,stream,console=verbose_console)
         runners=[]
         for seed in config['experiment']['seeds']:
-            runner=CascadeReservoirRunner(data,physical,config,seed,episode_log=stream,
+            runner=runner_class(data,physical,config,seed,episode_log=stream,
                                           step_log=daily_writers.get(seed),periodic_window=periodic_window,
                                           training_sampler=training_samplers[seed],
                                           trajectory_log=trajectory_writers.get(seed),

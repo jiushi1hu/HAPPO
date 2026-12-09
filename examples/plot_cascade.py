@@ -260,7 +260,10 @@ def _validate_architecture(run):
     legacy_identity = shared and identity == 'one_hot_reservoir_id'
     if shared and identity not in ('none', 'one_hot_reservoir_id'):
         raise ValueError('Unsupported shared HAPPO actor identity features')
-    expected = dict(network_count=1 if shared else 5, optimizer_count=1 if shared else 5,
+    # DI-engine steps one Adam optimizer with five independent actor parameter groups.
+    experiment = (run.get('provenance') or {}).get('config', {}).get('experiment', {})
+    native = experiment.get('training_backend') == 'di_engine'
+    expected = dict(network_count=1 if shared else 5, optimizer_count=1 if shared or native else 5,
         raw_observation_dim=raw_dim,
         network_observation_dim=raw_dim+5 if legacy_identity else raw_dim,
         identity_features=identity if shared else 'implicit_in_separate_actor',

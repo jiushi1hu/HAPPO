@@ -17,6 +17,35 @@ STEP_METRIC_FIELDS = (
     'navigation_flow_penalty', 'navigation_flow_shortfall_m3s', 'navigation_flow_deficit_m3',
     'action_violation_rate', *(f'{reservoir}_{key}' for reservoir in IDS for key in ACTION_FIELDS),
 )
+CONSTRAINT_VECTOR_FIELDS = ('physical_low_m3s', 'physical_high_m3s',
+                     'service_feasible', 'ecological_flow_feasible', 'navigation_flow_feasible',
+                     'guaranteed_output_feasible')
+DEFICIT_FIELDS = dict(ecological_deficit_m3s='ecological_flow', navigation_deficit_m3s='navigation_flow',
+                      output_deficit_mw='guaranteed_output')
+INTERVAL_FIELDS = ('mapping_min_m3s', 'mapping_max_m3s', 'service_min_m3s', 'service_max_m3s')
+CONSTRAINT_FIELDS = (*CONSTRAINT_VECTOR_FIELDS, *INTERVAL_FIELDS, 'service_intervals_m3s', 'normalized_command',
+                     'action_violation', 'correction_magnitude_m3s', *DEFICIT_FIELDS)
+TWO_STAGE_STEP_FIELDS = STEP_METRIC_FIELDS + tuple(
+    f'{reservoir}_{key}' for reservoir in IDS for key in CONSTRAINT_FIELDS)
+
+
+def constraint_record(transition, i):
+    fields = {key: transition[key][i].item() for key in CONSTRAINT_VECTOR_FIELDS}
+    intervals = transition['service_intervals_m3s'][i]
+    fields.update(mapping_min_m3s=float(transition['mapping_min'][i]),
+                  mapping_max_m3s=float(transition['mapping_max'][i]),
+                  service_min_m3s=float(intervals[0][0]) if intervals else None,
+                  service_max_m3s=float(intervals[-1][1]) if intervals else None)
+    fields['service_intervals_m3s'] = json.dumps(intervals,
+                                                 separators=(',', ':'), allow_nan=False)
+    fields.update(normalized_command=float(transition['normalized_actions'][i]),
+                  correction_magnitude_m3s=float(abs(transition['release'][i]-transition['target_release'][i])),
+                  action_violation=bool(transition['action_violation'][i]))
+    for field, term in DEFICIT_FIELDS.items():
+        fields[field] = float(transition['service_shortfalls'][term][i])
+    return fields
+
+
 _STEP_VALUE_FIELDS = STEP_METRIC_FIELDS[6:]
 _OPTIONAL_STEP_FIELDS = ('navigation_flow_shortfall_m3s', 'navigation_flow_deficit_m3', 'ecological_flow_shortfall_m3s', 'ecological_flow_deficit_m3', 'guaranteed_output_shortfall_mw', 'guaranteed_output_deficit_mwh')
 
@@ -75,6 +104,8 @@ def step_record(transition, *, seed, episode, episode_step, phase, training_step
         for key, source in zip(ACTION_FIELDS, ('target_release', 'release', 'realized_action',
                                                'correction_magnitude', 'correction_penalty')):
             record[f'{reservoir}_{key}'] = float(transition[source][i])
+        if 'service_intervals_m3s' in transition:
+            record.update({f'{reservoir}_{key}': value for key, value in constraint_record(transition, i).items()})
     measurements = (
         ('navigation_flow_shortfall_m3s', 'service_shortfalls', 'navigation_flow'),
         ('navigation_flow_deficit_m3', 'service_shortfall_integrals', 'navigation_flow'),
@@ -97,17 +128,18 @@ class StepMetricsWriter:
     Missing service measurements are empty CSV cells, distinct from zero.
     """
 
-    def __init__(self, stream):
+    def __init__(self, stream, *, two_stage=False):
+        self.fields = TWO_STAGE_STEP_FIELDS if two_stage else STEP_METRIC_FIELDS
         self.stream = stream
         self.writer = csv.writer(stream, lineterminator='\n')
-        self.writer.writerow(STEP_METRIC_FIELDS)
+        self.writer.writerow(self.fields)
         self.stream.flush()
 
     def write(self, record):
-        if set(record) != set(STEP_METRIC_FIELDS):
+        if set(record) != set(self.fields):
             raise ValueError('Daily CSV rows must contain exactly STEP_METRIC_FIELDS')
         row = []
-        for name in STEP_METRIC_FIELDS:
+        for name in self.fields:
             value = record[name]
             if name in _STEP_VALUE_FIELDS:
                 if value is None and name in _OPTIONAL_STEP_FIELDS:

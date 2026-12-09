@@ -222,7 +222,7 @@ def _preserve_training_state(actors):
 
 
 def evaluate_periodic_policy(actors, data, physical_config, *, seed, evaluation_round,
-                             training_steps, window, gamma, correction_diagnostics=None):
+                             training_steps, window, gamma, correction_diagnostics=None, step_log=None):
     """Evaluate the current policy in a fresh environment without training it."""
     if (isinstance(evaluation_round, (bool, np.bool_)) or
             not isinstance(evaluation_round, (int, np.integer)) or evaluation_round < 0):
@@ -251,7 +251,7 @@ def evaluate_periodic_policy(actors, data, physical_config, *, seed, evaluation_
                 episode=int(evaluation_round), training_steps=int(training_steps),
                 gamma=gamma, source_years=window['source_years'],
                 episode_days=window['episode_horizon_days'], deterministic=True,
-                action_observer=count_commands, correction_diagnostics=correction_diagnostics)
+                action_observer=count_commands, step_log=step_log, correction_diagnostics=correction_diagnostics)
     except InfeasibleCascade as exc:
         progress = getattr(exc, 'evaluation_progress', {})
         result.update({metric: None for metric in metrics})

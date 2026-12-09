@@ -4,6 +4,8 @@ import numpy as np
 
 from harl.envs.cascade_reservoir.data_loader import IDS
 from harl.envs.cascade_reservoir.dispatch_kernel import FLOW_TOLERANCE
+from harl.envs.cascade_reservoir.service_projection import project_release
+from harl.envs.cascade_reservoir.training_metrics import constraint_record
 from harl.envs.cascade_reservoir.reward import LOCAL_GLOBAL_ALPHA, service_shortfall
 
 METRICS = (
@@ -47,7 +49,13 @@ class CorrectionDiagnostics:
         # A tiny inverted interval is resolved by the dispatch kernel's midpoint rule.
         midpoint = np.clip((low+high)/2, 0., view.release_cap)
         reachable = np.where(low > high, midpoint, np.clip(candidates, low, high))
-        minimum = np.min(np.abs(actions-(reachable-qmin)/span), axis=0)
+        two_stage = 'service_intervals_m3s' in row
+        if two_stage:
+            reachable = np.column_stack([project_release(candidates[:, i], intervals, low[i], high[i])
+                                         for i, intervals in enumerate(row['service_intervals_m3s'])])
+        inverses = np.divide(reachable-qmin, span, where=span>0,
+                             out=np.broadcast_to(actions, reachable.shape).copy())
+        minimum = np.min(np.abs(actions-inverses), axis=0)
         rmin, rmax = reachable.min(axis=0), reachable.max(axis=0)
         collapsed = high-low <= FLOW_TOLERANCE
         ratio = np.divide(rmax-rmin, high-low, out=np.full(len(IDS), np.nan), where=~collapsed)
@@ -99,12 +107,14 @@ class CorrectionDiagnostics:
             local_reward=row['local_rewards'], global_reward=np.full(len(IDS), row['global_reward']),
             mixed_reward=row['mixed_rewards'], system_reward=np.full(len(IDS), row['system_reward']))
         thresholds = env.operation_reward.thresholds
+        observed_inverse = inverses[row['sampled_actions'], np.arange(len(IDS))]
+        reference_bounds = (low, high) if two_stage else csv_bounds.T
         checks = [
-            np.isclose(qmin,csv_bounds[:,0]) & np.isclose(qmax,csv_bounds[:,1]),
+            np.isclose(qmin,reference_bounds[0]) & np.isclose(qmax,reference_bounds[1]),
             np.isclose(command, row['requested_normalized_actions']),
             np.isclose(qmin+command*span, target), np.isclose(observed_bin_release,release),
-            np.isclose((release-qmin)/span,row['realized_action']),
-            np.isclose(abs(command-(release-qmin)/span),magnitude),
+            np.isclose(observed_inverse,row['realized_action']),
+            np.isclose(abs(command-observed_inverse),magnitude),
             np.isclose(corr,-np.maximum(0.,magnitude-.03)), row['action_violation']==(magnitude>.03),
             np.isclose(local_gen,row['power']/view.power_cap),
             np.isclose(global_gen,row['power'].sum()/view.power_cap.sum()),
@@ -145,6 +155,8 @@ class CorrectionDiagnostics:
             for name, values in daily.items():
                 value = values[i]
                 record[name] = float(value) if np.isfinite(value) else ''
+            if two_stage:
+                record.update(constraint_record(row, i))
             self.daily_writer = _write(self.daily_writer,self.daily,record)
 
     def finish(self, seed, update, status):

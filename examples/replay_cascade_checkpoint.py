@@ -80,7 +80,8 @@ def main():
     torch.use_deterministic_algorithms(True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open('x', encoding='utf-8', newline='') as stream:
-        result = policy.replay(args.source_years, args.episode_days, ReplayTraceWriter(stream),
+        result = policy.replay(args.source_years, args.episode_days, ReplayTraceWriter(
+            stream, two_stage=policy.physical_config.get('action_constraint_mode') == 'two_stage'),
                                action_overrides=overrides)
     result['checkpoint'] = str(args.checkpoint.resolve())
     result['trace_csv'] = str(args.output.resolve())

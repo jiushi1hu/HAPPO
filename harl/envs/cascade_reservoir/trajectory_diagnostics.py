@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from harl.common.advantages import advantage_mode, rollout_advantages
+from harl.envs.cascade_reservoir.service_projection import project_release
 from harl.envs.cascade_reservoir.data_loader import IDS, next_dispatch_day
 from harl.envs.cascade_reservoir.dispatch_kernel import release_from_normalized_action
 from harl.envs.cascade_reservoir.learning_signal import critic_reward_spec
@@ -105,7 +106,8 @@ def _number(value, name):
     return number
 
 
-def ecological_action_diagnostics(probabilities, lower, upper, threshold, *, mapping_min, mapping_max, forced_release=None):
+
+def ecological_action_diagnostics(probabilities, lower, upper, threshold, *, mapping_min, mapping_max, forced_release=None, service_intervals=None):
     """Measure a policy against realized same-day bounds, without changing actions.
 
     Compliance uses the reward's tolerance and includes zero-probability commands
@@ -132,7 +134,8 @@ def ecological_action_diagnostics(probabilities, lower, upper, threshold, *, map
             raise ValueError('Diagnostic release bounds must be ordered')
         targets = release_from_normalized_action(mapping_min, mapping_max,
             np.arange(probabilities.size, dtype=np.float64)/(probabilities.size-1))
-        releases = np.clip(targets, lower, upper)
+        releases = (np.clip(targets, lower, upper) if service_intervals is None else
+                    project_release(targets, service_intervals, lower, upper))
     else:
         releases = np.full(probabilities.size, _number(forced_release, 'forced release'))
     compliant = ecological_flow_shortfall(threshold, releases) == 0.
@@ -263,6 +266,8 @@ class TrajectoryDiagnosticsWriter:
                 raise ValueError('timestep_seconds must be positive')
             for name in (*_PHYSICAL_COLUMNS.values(), 'controls', 'sampled_actions', 'actions'):
                 row[name] = _array(transition[name], (len(IDS),), name).copy()
+            if 'service_intervals_m3s' in transition:
+                row['service_intervals_m3s'] = transition['service_intervals_m3s'].copy()
             if not np.isin(row['controls'], (0., 1.)).all():
                 raise ValueError('controls must be binary')
             for name in ('sampled_actions', 'actions'):
@@ -417,6 +422,8 @@ class TrajectoryDiagnosticsWriter:
                         transition['low'][i], transition['high'][i],
                         None if thresholds is None else thresholds[i],
                         mapping_min=transition['mapping_min'][i], mapping_max=transition['mapping_max'][i],
+                        service_intervals=(transition['service_intervals_m3s'][i]
+                                           if 'service_intervals_m3s' in transition else None),
                         forced_release=transition['release'][i] if forced else None))
                     cells = []
                     for key in TRAJECTORY_DIAGNOSTIC_FIELDS:

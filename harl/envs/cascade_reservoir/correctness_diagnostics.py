@@ -234,7 +234,9 @@ class CorrectnessRecorder:
                 global_reward -= float(relative_cost.sum())
             else:
                 costs += relative_cost
-        realized = (release-row['mapping_min'])/(row['mapping_max']-row['mapping_min'])
+        width = row['mapping_max']-row['mapping_min']
+        realized = np.divide(release-row['mapping_min'], width, where=width>0,
+                             out=row['normalized_actions'].copy())
         costs += np.maximum(np.abs(row['normalized_actions']-realized)-.03, 0.)
         local = local_generation-costs
         return dict(generation_reward=generation, global_reward=global_reward,
