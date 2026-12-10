@@ -2,7 +2,13 @@
 .DS_Store
 
 # 训练输出
-runs/
+# 1. 递归忽略 runs 下所有层级的全部文件和子目录
+runs/**/*
+# 2. 放行所有层级的子目录（让 Git 能深入目录扫描到 png 文件）
+!runs/**/
+# 3. 仅放行所有层级的 .png 图片
+!runs/**/*.png
+
 wandb/
 logs/
 
