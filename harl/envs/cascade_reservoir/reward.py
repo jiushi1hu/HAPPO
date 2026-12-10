@@ -40,7 +40,7 @@ def reward_metadata(data, config=None):
                 local_global_alpha=LOCAL_GLOBAL_ALPHA,
                 action_mapping=('cascade_feasible_target_projected_to_service_bounds'
                                 if (config or {}).get('action_constraint_mode') == 'two_stage'
-                                else 'daily_csv_target_clipped_to_physical_interval'),
+                                else 'engineering_target_clipped_to_physical_interval'),
                 correction_definition='-max(0, abs(command - realized_action) - 0.03)',
                 service_requirements=service_requirement_metadata(data))
 

@@ -58,7 +58,7 @@ class CascadeCutoffTest(unittest.TestCase):
                                    env.data.inflow_forecast[0]/env.data.release_cap, rtol=1e-6)
         np.testing.assert_array_equal(env.state()[:110], env.actor_observations().ravel())
 
-    def test_bounded_flow_references_and_realized_action_tails(self):
+    def test_bounded_flow_references_and_raw_realized_action(self):
         from copy import copy
         data = copy(self.data)
         train = np.isin(data.years, data.training_years)
@@ -70,13 +70,13 @@ class CascadeCutoffTest(unittest.TestCase):
         data.inflow_forecast = ratios * data.forecast_reference
         data.external = ratios * data.inflow_reference
         zeros = np.zeros_like(ratios)
-        realized = np.array([[-2., -1., .5, 2., 3.]])
+        realized = np.array([[0., .125, .5, .875, 1.]])
         args = (data, None, data.vmin[None], zeros, zeros, realized, zeros, zeros, [0])
         obs = actor_observations_from_components(*args, observation_normalization='bounded')[0]
         np.testing.assert_allclose(obs[:, 1], [0., .45, .9, .99, .9+.3/(3.+1./9.)])
         np.testing.assert_array_equal(obs[:, 1], obs[:, 2])
         np.testing.assert_array_equal(obs[1:, 16], obs[:-1, 2])
-        np.testing.assert_allclose(obs[:, 13], [ .1/17, .1/9, .5, 1.-.1/9, 1.-.1/17])
+        np.testing.assert_allclose(obs[:, 13], realized[0])
         np.testing.assert_array_equal(actor_observations_from_components(*args),
             actor_observations_from_components(*args, observation_normalization='original'))
 
@@ -100,6 +100,33 @@ class CascadeCutoffTest(unittest.TestCase):
         self.assertEqual((log['decision_days'], log['counts'][0][12], log['rates'][0][12]), (1, 1, 1.))
         env.reset()
         self.assertIsNone(env.observation_clipping_log()['observation_clipping']['rates'])
+
+    def test_daily_engineering_projection(self):
+        cfg = dict(self.physical, observation_normalization='bounded')
+        env = episode_environment(self.data, cfg, [1965], 32)
+        obs = env.reset()[0]
+        np.testing.assert_array_equal(obs[:, [7, 13]], 0.)
+        bins = np.arange(100)[:, None] / 99.
+        for day in range(31):
+            commands = (np.arange(5)*23 + 17*day) % 100
+            obs = env.step(commands)[0]
+            row = env.last_transition
+            cap = env.data.release_cap
+            np.testing.assert_array_equal(row['mapping_min'], 0.)
+            np.testing.assert_array_equal(row['mapping_max'], cap)
+            lo, hi = row['low'], row['high']
+            self.assertTrue(((0 <= lo) & (lo <= hi) & (hi <= cap)).all())
+            b = row['release']/cap
+            self.assertTrue(((0 <= b) & (b <= 1)).all())
+            np.testing.assert_allclose(obs[:, 7], commands/99.)
+            np.testing.assert_allclose(obs[:, 13], b)
+            mag = abs(commands/99.-b)
+            np.testing.assert_allclose(row['correction_penalty'], -np.maximum(0., mag-.03))
+            projected = np.clip(cap*bins, lo, hi)/cap
+            self.assertTrue((abs(bins-projected).min(axis=0) <= .03).all())
+            np.testing.assert_allclose(row['inflow'][1:], row['external'][1:]+row['release'][:-1])
+            np.testing.assert_allclose(row['storage_end'], row['storage_start']+
+                                       env.physics.dt*(row['inflow']-row['release']))
 
     def test_forecast_zscore_uses_training_issues_for_both_neighbors(self):
         data = self.data

@@ -186,8 +186,7 @@ def compute_counterfactual_credit(physics, operation_reward, critic, value_norma
         normalized = actions[row].astype(np.float64)/(bins-1)
         normalized[np.arange(len(indices)), actor] = command/(bins-1)
         dispatch = batched_transition(physics, values['storage_start'][row], values['external'][row],
-            normalized, values['storage_lower'][row], values['storage_upper'][row],
-            release_bounds=observation.release_bounds[next_indices.reshape(-1)[row]-1])
+            normalized, values['storage_lower'][row], values['storage_upper'][row])
         q = system_rewards_from_dispatch(operation_reward, dispatch)
         continuing = masks[row] > 0.
         if gamma > 0. and continuing.any():

@@ -7,7 +7,8 @@ import unittest
 import numpy as np
 
 from harl.envs.cascade_reservoir.data_loader import IDS, load_release_bounds
-from harl.envs.cascade_reservoir.dispatch_kernel import dispatch_release
+from harl.envs.cascade_reservoir.level_ramp import RampConflictWriter
+from harl.envs.cascade_reservoir.dispatch_kernel import InfeasibleCascade, dispatch_release
 
 
 class ActionCorrectionTest(unittest.TestCase):
@@ -31,21 +32,50 @@ class ActionCorrectionTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_release_bounds(path, days[:1])
 
-    def test_collapsed_dispatch_retains_command_dependent_cost(self):
-        # Fixed storage forces each outlet to pass exactly its incoming flow.
-        storage = np.zeros((2, 5))
-        external = np.zeros_like(storage)
-        external[:, 0] = 20.
-        actions = np.array([[0.] * 5, [1.] * 5])
-        result = dispatch_release(storage, external, actions, storage, storage,
-                                  np.full(5, 50.), 1., mapping_min=np.zeros(5),
-                                  mapping_max=np.full(5, 10.))
-        np.testing.assert_array_equal(result['target_release'], 10*actions)
-        np.testing.assert_array_equal(result['release'], np.full_like(actions, 20.))
-        np.testing.assert_array_equal(result['realized_action'], np.full_like(actions, 2.))
-        np.testing.assert_allclose(result['correction_penalty'], -(2-actions-.03))
-        np.testing.assert_array_equal(result['actions'], actions)
-        self.assertTrue(result['action_violation'].all())
+    def test_engineering_mapping_and_storage_projection(self):
+        storage = np.full((1, 5), 6000.)
+        lower, upper = np.zeros_like(storage), 2*storage
+        upper[:, 0] = 3000.
+        row = dispatch_release(storage, np.zeros_like(storage), np.full_like(storage, .1),
+                               lower, upper, np.full(5, 4000.), 1.,
+                               mapping_min=np.full(5, 2000.), mapping_max=np.full(5, 4000.))
+        for key, expected in [('low', 3000.), ('high', 4000.), ('target_release', 2200.),
+                              ('release', 3000.), ('realized_action', .5),
+                              ('correction_magnitude', .4), ('correction_penalty', -.37)]:
+            self.assertAlmostEqual(row[key][0, 0], expected)
+
+    def test_singleton_mapping_and_empty_intersection(self):
+        storage = np.zeros((1, 5))
+        actions = np.full_like(storage, .27)
+        bounds = np.zeros(5)
+        row = dispatch_release(storage, storage, actions, storage, storage, bounds, 1.,
+                               mapping_min=bounds, mapping_max=bounds)
+        self.assertTrue(row['degenerate_mapping'].all())
+        np.testing.assert_array_equal(row['realized_action'], actions)
+        np.testing.assert_array_equal(row['correction_magnitude'], 0.)
+        external = storage.copy()
+        external[0, 0] = 1.e-10
+        with self.assertRaises(InfeasibleCascade) as ctx:
+            dispatch_release(storage, external, actions, storage, storage, bounds, 1.,
+                             mapping_min=bounds, mapping_max=bounds)
+        conflict = ctx.exception.conflicts[0]
+        self.assertEqual(conflict['actual_inflow_m3s'], 1.e-10)
+        self.assertGreater(conflict['release_lower_m3s'], conflict['release_upper_m3s'])
+        self.assertEqual(conflict['engineering_max_m3s'], 0.)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'conflicts.csv'
+            writer = RampConflictWriter(path, seed=1)
+            try:
+                writer.write(ctx.exception.conflicts, 'evaluation')
+            finally:
+                writer.close()
+            with path.open() as stream:
+                saved = next(csv.DictReader(stream))
+            for key in ('engineering_min_m3s', 'engineering_max_m3s', 'actual_inflow_m3s',
+                        'current_storage_m3', 'next_storage_min_m3', 'next_storage_max_m3',
+                        'release_lower_m3s', 'release_upper_m3s'):
+                self.assertEqual(float(saved[key]), conflict[key])
 
     def test_target_inside_physical_interval(self):
         storage = np.full((1, 5), 100.)

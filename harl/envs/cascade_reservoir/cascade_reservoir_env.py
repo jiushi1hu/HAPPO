@@ -51,14 +51,6 @@ def _bounded_flow(flow, reference):
     return .9 * np.minimum(ratio, 1.) + .1 * (excess / (1./9. + excess))
 
 
-def _bounded_realized(action):
-    encoded = .1 + .8 * np.clip(action, 0., 1.)
-    below, above = action < 0., action > 1.
-    encoded[below] = .1 / (1. - 8. * action[below])
-    encoded[above] = 1. - .1 / (1. + 8. * (action[above] - 1.))
-    return encoded
-
-
 def actor_observation_features(use_daily_level_limits=None, flow_normalization="baseline"):
     """Return the fixed 22-feature layout for either daily-limit setting."""
     if flow_normalization == "release_capacity":
@@ -127,7 +119,6 @@ def actor_observations_from_components(data, level_limits, storage, previous_rel
     if bounded:
         flow_observation_scale = 1.
         forecast_feature = _bounded_flow(forecast, data.forecast_reference)
-        previous_realized_action = _bounded_realized(previous_realized_action)
     elif flow_normalization == "baseline":
         forecast_feature = (forecast-data.flow_mean)/data.flow_std
     elif flow_normalization == "forecast_zscore":
@@ -232,9 +223,7 @@ class CascadeReservoirEnv:
                         **(dict(forecast_mean_m3s=self.data.forecast_mean.tolist(),
                                 forecast_scale_m3s=self.data.forecast_std.tolist())
                            if self.flow_normalization == 'forecast_zscore' else {}),
-                        previous_realized_action=('previous release normalized by its Eq. (3) bounds; zero at reset'
-                            if self.physics.action_constraint_mode == 'two_stage' else
-                            'previous executed release normalized by its action-date CSV bounds, unclipped; zero at reset'),
+                        previous_realized_action='previous executed release in original Eq. (3) coordinates; zero at reset',
                         release='actual total release / release capacity',
                         turbine='actual turbine release / turbine capacity',
                         power='actual power / installed capacity',
@@ -262,11 +251,11 @@ class CascadeReservoirEnv:
                 operating_level_min_m=self._level_min.tolist(), operating_level_max_m=self._level_max.tolist(),
                 release_capacity_m3s=self.data.release_cap.tolist(), turbine_capacity_m3s=self.data.turbine_cap.tolist(),
                 installed_capacity_MW=self.data.power_cap.tolist(),
-                previous_realized_action='a<0: 0.1/(1-8*a); 0<=a<=1: 0.1+0.8*a; a>1: 1-0.1/(1+8*(a-1)); reset a=0',
                 seasonal='calendar sine and cosine', requested_action='normalized discrete action unchanged',
                 flood='June through September indicator', output_limits='[0,1] except seasonal sine/cosine [-1,1]')
+        metadata['action_constraint_mode'] = self.physics.action_constraint_mode
+        metadata['action_mapping_basis'] = 'engineering_total_outlet_capacity'
         if self.physics.action_constraint_mode == 'two_stage':
-            metadata['action_constraint_mode'] = 'two_stage'
             metadata['action_mapping_basis'] = 'cascade_compatible_hard_operating_bounds'
         return metadata
 
@@ -508,8 +497,8 @@ class CascadeReservoirEnv:
                 lower, upper, ramp_info = self.level_ramp_limits.effective_storage_bounds(
                     self.data, self.storage, self.data.dates[self.index], lower, upper,
                     next_level_lower, next_level_upper)
-            bounds = dict(storage_lower=lower, storage_upper=upper, release_bounds=self.data.release_bounds[self.index])
-            result = self.physics.transition(self.storage,self.data.external[self.index],normalized,**bounds)
+            result = self.physics.transition(self.storage, self.data.external[self.index], normalized,
+                                             storage_lower=lower, storage_upper=upper)
         except RuntimeError as exc:
             raise self._transition_failure(exc, self.data.dates[self.index],
                                           actions, ramp_info) from exc

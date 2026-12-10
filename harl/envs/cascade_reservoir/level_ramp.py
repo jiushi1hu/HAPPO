@@ -24,7 +24,11 @@ CONFLICT_FIELDS = (
     'effective_level_lower_m', 'effective_level_upper_m',
     'current_storage_m3', 'existing_storage_lower_m3',
     'existing_storage_upper_m3', 'effective_storage_lower_m3',
-    'effective_storage_upper_m3')
+    'effective_storage_upper_m3', 'row', 'feasibility_mode', 'timestep_seconds',
+    'engineering_min_m3s', 'engineering_max_m3s', 'actual_inflow_m3s',
+    'external_inflow_m3s', 'cascade_storage_m3', 'next_storage_min_m3',
+    'next_storage_max_m3', 'storage_release_min_m3s', 'storage_release_max_m3s',
+    'release_lower_m3s', 'release_upper_m3s')
 
 
 def _finite_nonnegative(value, name):

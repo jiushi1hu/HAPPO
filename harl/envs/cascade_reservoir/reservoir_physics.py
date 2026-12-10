@@ -40,9 +40,9 @@ class ReservoirPhysics:
             if not np.allclose(data.head_sensitivity["efficiency"], eta, rtol=0., atol=1e-12):
                 raise ValueError("Head sensitivity efficiency must match the physical configuration")
             self.head_data_status = "assumed_sensitivity_only"
-        self.action_constraint_mode = config.get('action_constraint_mode', 'legacy')
-        if self.action_constraint_mode not in ('legacy', 'two_stage'):
-            raise ValueError('action_constraint_mode must be legacy or two_stage')
+        self.action_constraint_mode = config.get('action_constraint_mode', 'engineering')
+        if self.action_constraint_mode not in ('engineering', 'two_stage'):
+            raise ValueError('action_constraint_mode must be engineering or two_stage')
         self.service_projection = ServiceProjection(self) if self.action_constraint_mode == 'two_stage' else None
         self.reference_energy = float(24 * data.power_cap.sum())
 
@@ -115,9 +115,11 @@ class ReservoirPhysics:
                 raise InfeasibleCascade("Empty downstream-compatible release interval")
         return lo, hi
 
-    def transition(self, storage, external, actions, storage_lower=None, storage_upper=None, *, release_bounds):
+    def transition(self, storage, external, actions, storage_lower=None, storage_upper=None, *, release_bounds=None):
         """Apply one action using only information available at decision time.
 
+        The historical release_bounds keyword is accepted for caller compatibility.
+        Engineering capacity supplies the mapping endpoints.
         Bounds constrain end-of-day storage. Every decision uses the same
         physical action mapping; episode boundaries impose no extra release
         restrictions and storage is never overwritten.
@@ -133,7 +135,7 @@ class ReservoirPhysics:
             raise InfeasibleCascade("Starting storage violates operating bounds")
         dispatched = dispatch_release(storage[None], external[None], actions[None],
             storage_min[None], storage_max[None], d.release_cap, self.dt,
-            mapping_min=release_bounds[:, 0], mapping_max=release_bounds[:, 1], feasibility_mode=self.feasibility_mode,
+            feasibility_mode=self.feasibility_mode,
             service_projection=self.service_projection)
         def unbatch(value):
             if isinstance(value, dict):

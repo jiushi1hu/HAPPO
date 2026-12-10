@@ -30,16 +30,6 @@ class InfeasibleCascade(RuntimeError):
         self.conflicts = [] if conflicts is None else [dict(value) for value in conflicts]
 
 
-def _release_conflicts(lower, upper, failed, reason):
-    records = []
-    for row, reservoir in zip(*np.where(failed)):
-        records.append(dict(row=int(row), reservoir=IDS[int(reservoir)],
-            reservoir_index=int(reservoir), reason=reason,
-            release_lower_m3s=float(lower[row, reservoir]),
-            release_upper_m3s=float(upper[row, reservoir])))
-    return records
-
-
 def _matrix(value, name, shape=None):
     result = np.asarray(value, dtype=np.float64)
     if result.ndim != 2 or result.shape[1] != 5 or not np.isfinite(result).all():
@@ -56,21 +46,16 @@ def _vectors(value, name, shape):
     return np.broadcast_to(result, shape)
 
 
-def _backward(storage, external, storage_lower, storage_upper, release_cap, dt):
+def _backward(storage, external, storage_lower, storage_upper, engineering_min, engineering_max, dt):
     """Propagate downstream storage and outlet compatibility upstream."""
-    lower, upper = np.zeros_like(storage), release_cap.copy()
+    lower, upper = engineering_min.copy(), engineering_max.copy()
     conflicts = np.zeros(storage.shape, dtype=bool)
     for i in range(3, -1, -1):
         lower[:, i] = np.maximum(lower[:, i], lower[:, i+1]-external[:, i+1]+
                                 (storage_lower[:, i+1]-storage[:, i+1])/dt)
         upper[:, i] = np.minimum(upper[:, i], upper[:, i+1]-external[:, i+1]+
                                 (storage_upper[:, i+1]-storage[:, i+1])/dt)
-        conflicts[:, i] |= lower[:, i] > upper[:, i]+FLOW_TOLERANCE
-    # Reservoir zero's own storage interval completes the joint feasibility
-    # test; subsequent reservoirs have compatible choices by construction.
-    first_lower = np.maximum(lower[:, 0], external[:, 0]+(storage[:, 0]-storage_upper[:, 0])/dt)
-    first_upper = np.minimum(upper[:, 0], external[:, 0]+(storage[:, 0]-storage_lower[:, 0])/dt)
-    conflicts[:, 0] |= first_lower > first_upper+FLOW_TOLERANCE
+        conflicts[:, i] |= lower[:, i] > upper[:, i]
     return lower, upper, conflicts
 
 
@@ -80,11 +65,13 @@ def release_from_normalized_action(lower, upper, action):
 
 
 def dispatch_release(storage, external, actions, storage_lower, storage_upper,
-                     release_cap, dt, *, mapping_min, mapping_max, feasibility_mode=DEFAULT_FEASIBILITY_MODE,
+                     release_cap, dt, *, mapping_min=None, mapping_max=None, feasibility_mode=DEFAULT_FEASIBILITY_MODE,
                      service_projection=None):
     """Return release dispatch for independent rows, each with five reservoirs.
 
     Inputs are ``(N,5)`` arrays; release_cap may also be a five-vector.
+    The default engineering interval is [0, release_cap]. Supplied mapping
+    endpoints must be engineering limits within that interval.
     All returned arrays retain the leading row dimension, including diagnostics.
     No input is modified. Empty batches are supported.
 
@@ -108,29 +95,32 @@ def dispatch_release(storage, external, actions, storage_lower, storage_upper,
     if not np.isscalar(dt) or not np.isfinite(dt) or dt <= 0.:
         raise ValueError('The dispatch time step must be finite and positive')
     if ((external < 0.).any() or (actions < 0.).any() or (actions > 1.).any() or
-            (cap <= 0.).any() or (storage_lower > storage_upper).any()):
+            (cap < 0.).any() or (storage_lower > storage_upper).any()):
         raise ValueError('Invalid forcing, actions, capacity or storage bounds')
+    engineering_min = (np.zeros_like(storage) if mapping_min is None else
+                       _vectors(mapping_min, 'Engineering minimum', shape))
+    engineering_max = cap if mapping_max is None else _vectors(mapping_max, 'Engineering maximum', shape)
+    if ((engineering_min < 0.) | (engineering_max > cap) | (engineering_min > engineering_max)).any():
+        raise ValueError('Engineering bounds must be ordered and within total outlet capacity')
+    lower, upper = engineering_min, engineering_max
     if feasibility_mode == 'backward':
-        physical_lower, physical_upper, physical_conflict = _backward(
-            storage, external, storage_lower, storage_upper, cap, dt)
-        if physical_conflict.any():
-            raise InfeasibleCascade('Empty physically compatible release interval',
-                conflicts=_release_conflicts(physical_lower, physical_upper,
-                    physical_conflict, 'cascade_storage_compatibility'))
-        lower, upper = physical_lower, physical_upper
-    else:
-        # Forward-only ablation: no downstream storage compatibility is
-        # propagated upstream. Each reservoir keeps its own bounds and capacity.
-        lower, upper = np.zeros_like(storage), cap.copy()
+        lower, upper, failed = _backward(storage, external, storage_lower, storage_upper,
+                                         engineering_min, engineering_max, dt)
+        if failed.any():
+            conflicts = []
+            for row, i in zip(*np.where(failed)):
+                conflicts.append(dict(row=int(row), reservoir=IDS[i], reservoir_index=int(i),
+                    reason='cascade_storage_compatibility', release_lower_m3s=float(lower[row, i]),
+                    release_upper_m3s=float(upper[row, i]), timestep_seconds=float(dt),
+                    current_storage_m3=float(storage[row, i]), cascade_storage_m3=storage[row].tolist(), external_inflow_m3s=external[row].tolist(),
+                    next_storage_min_m3=storage_lower[row].tolist(), next_storage_max_m3=storage_upper[row].tolist(),
+                    engineering_min_m3s=engineering_min[row].tolist(), engineering_max_m3s=engineering_max[row].tolist()))
+            raise InfeasibleCascade('Empty physically compatible release interval', conflicts)
     inflow, release, low, high = [np.empty(shape) for _ in range(4)]
     controls = np.ones(shape, dtype=np.float32)
     extra = {}
     if service_projection is None:
-        mapping_min = _vectors(mapping_min, 'CSV minimum', shape)
-        mapping_max = _vectors(mapping_max, 'CSV maximum', shape)
-        span = mapping_max - mapping_min
-        if (span <= 0.).any():
-            raise ValueError('Daily action mapping requires a positive range')
+        mapping_min, mapping_max = engineering_min, engineering_max
         target = release_from_normalized_action(mapping_min, mapping_max, actions)
     else:
         mapping_min, mapping_max = low, high
@@ -147,25 +137,24 @@ def dispatch_release(storage, external, actions, storage_lower, storage_upper,
         storage_ceiling = inflow[:, i] + (storage[:, i]-storage_lower[:, i])/dt
         low[:, i] = np.maximum(lower[:, i], storage_floor)
         high[:, i] = np.minimum(upper[:, i], storage_ceiling)
-        if (low[:, i] > high[:, i]+FLOW_TOLERANCE).any():
-            failed = (low[:, i] > high[:, i]+FLOW_TOLERANCE)
+        failed = low[:, i] > high[:, i]
+        if failed.any():
             empty[failed, i] = True
             raise InfeasibleCascade('Empty feasible release interval at reservoir '+str(i),
                 conflicts=[dict(row=int(row), reservoir=IDS[i], reservoir_index=int(i),
                     reason='reservoir_release_interval', feasibility_mode=feasibility_mode,
-                    release_lower_m3s=float(low[row, i]),
+                    current_storage_m3=float(storage[row, i]), actual_inflow_m3s=float(inflow[row, i]),
+                    next_storage_min_m3=float(storage_lower[row, i]), next_storage_max_m3=float(storage_upper[row, i]),
+                    storage_release_min_m3s=float(storage_floor[row]), storage_release_max_m3s=float(storage_ceiling[row]),
+                    engineering_min_m3s=float(engineering_min[row, i]), engineering_max_m3s=float(engineering_max[row, i]),
+                    timestep_seconds=float(dt), release_lower_m3s=float(low[row, i]),
                     release_upper_m3s=float(high[row, i]))
                     for row in np.flatnonzero(failed)])
         collapsed = high[:, i]-low[:, i] <= FLOW_TOLERANCE
         controls[collapsed, i] = 0.
-        midpoint = np.clip(.5*(low[:, i]+high[:, i]), 0., cap[:, i])
         if service_projection is None:
-            release[:, i] = np.where(low[:, i] > high[:, i], midpoint,
-                                     np.clip(target[:, i], low[:, i], high[:, i]))
+            release[:, i] = np.clip(target[:, i], low[:, i], high[:, i])
         else:
-            # Represent tolerated roundoff inversions by the existing physical midpoint.
-            inverted = low[:, i] > high[:, i]
-            low[inverted, i] = high[inverted, i] = midpoint[inverted]
             # Eq. (3) uses the full hard interval before applying any service floor.
             target[:, i] = release_from_normalized_action(mapping_min[:, i], mapping_max[:, i], actions[:, i])
             for row in range(shape[0]):
@@ -177,17 +166,15 @@ def dispatch_release(storage, external, actions, storage_lower, storage_upper,
                 extra['ecological_flow_feasible'][row, i] = service_projection.ecology[i] <= high[row, i]
                 extra['navigation_flow_feasible'][row, i] = service_projection.navigation[i] <= high[row, i]
                 release[row, i] = project_release(target[row, i], components, low[row, i], high[row, i])
-    if service_projection is None:
-        realized = (release-mapping_min)/span
-    else:
-        # A zero-width physical interval maps every command to its unique release.
-        # Retain the command as its inverse when execution has not changed the target.
-        span = mapping_max-mapping_min
-        realized = np.divide(release-mapping_min, span, out=actions.copy(), where=span > 0)
+    span = mapping_max - mapping_min
+    # At unchanged targets the analytic inverse is the command, including
+    # singleton mappings where all commands represent the same release.
+    realized = np.divide(release-mapping_min, span, out=actions.copy(),
+                         where=(span > 0) & (release != target))
     magnitude = np.abs(actions-realized)
     return dict(inflow=inflow, release=release, low=low, high=high,
                 mapping_min=mapping_min, mapping_max=mapping_max, target_release=target,
-                realized_action=realized, correction_magnitude=magnitude,
+                degenerate_mapping=(span == 0), realized_action=realized, correction_magnitude=magnitude,
                 correction_penalty=-np.maximum(0., magnitude-.03), action_violation=magnitude>.03,
                 controls=controls, actions=actions.copy(), empty_interval=empty,
                 forced_interval=(controls == 0),

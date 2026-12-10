@@ -70,8 +70,8 @@ def main(argv=None):
                         help='Bootstrap training cutoffs from the next chronological training state')
     parser.add_argument('--ppo-epochs',type=int,help='Actor optimization epochs per collection round')
     parser.add_argument('--head-model',choices=HEAD_MODELS)
-    parser.add_argument('--action-constraint-mode', choices=('legacy', 'two_stage'),
-                        help='Use the original CSV mapping or physical mapping followed by service projection')
+    parser.add_argument('--action-constraint-mode', choices=('engineering', 'two_stage'),
+                        help='Use engineering capacity with soft services (default), or explicitly select service projection')
     parser.add_argument('--feasibility-mode',choices=FEASIBILITY_MODES,
                         help='Release feasibility: backward (original downstream-to-upstream propagation) '
                              'or forward_local (ablation without propagation)')

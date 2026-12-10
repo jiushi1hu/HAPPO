@@ -56,9 +56,10 @@ def _forebay_levels(physics, storage):
 
 
 def batched_transition(physics, storage, external, actions,
-                       storage_lower=None, storage_upper=None, *, release_bounds):
+                       storage_lower=None, storage_upper=None, *, release_bounds=None):
     """Evaluate normalized-command transitions with input shape ``(batch, 5)``.
 
+    The historical release_bounds keyword is accepted for caller compatibility.
     Optional end-state bounds have that shape or are broadcast five-vectors.
     Result vectors have shape ``(batch, 5)``; generation rewards and cascade
     residuals have shape ``(batch,)``. A failed row raises for the entire batch.
@@ -78,8 +79,7 @@ def batched_transition(physics, storage, external, actions,
     if ((storage < data.vmin-1.) | (storage > data.vmax+1.)).any():
         raise InfeasibleCascade('Starting storage violates operating bounds')
     dispatch = dispatch_release(storage, external, actions, storage_min, storage_max,
-                                data.release_cap, dt, mapping_min=release_bounds[..., 0],
-                                mapping_max=release_bounds[..., 1],
+                                data.release_cap, dt,
                                 service_projection=physics.service_projection,
                                 feasibility_mode=getattr(physics, 'feasibility_mode',
                                                          DEFAULT_FEASIBILITY_MODE))

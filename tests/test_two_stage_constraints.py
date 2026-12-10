@@ -185,12 +185,12 @@ class TwoStageConstraintsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'two_stage requires backward'):
             self.dispatch([.3]*5)
 
-    def test_original_csv_mapping_still_default(self):
+    def test_engineering_mapping_default_keeps_services_soft(self):
         self.config.pop('action_constraint_mode')
         self.data.guaranteed_output_mw[:] = 60.
         row = self.dispatch([.2]*5)
-        np.testing.assert_allclose(row['target_release'], 320.)
-        np.testing.assert_allclose(row['release'], 100.)
+        np.testing.assert_allclose(row['target_release'], 20.)
+        np.testing.assert_allclose(row['release'], 20.)
         self.assertNotIn('service_intervals_m3s', row)
 
     def test_configured_environment_batch_and_persisted_decision(self):

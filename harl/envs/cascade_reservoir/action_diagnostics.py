@@ -46,9 +46,7 @@ class CorrectionDiagnostics:
         span = qmax-qmin
         actions = np.arange(row['action_bins'])[:, None]/(row['action_bins']-1)
         candidates = qmin + actions*span
-        # A tiny inverted interval is resolved by the dispatch kernel's midpoint rule.
-        midpoint = np.clip((low+high)/2, 0., view.release_cap)
-        reachable = np.where(low > high, midpoint, np.clip(candidates, low, high))
+        reachable = np.clip(candidates, low, high)
         two_stage = 'service_intervals_m3s' in row
         if two_stage:
             reachable = np.column_stack([project_release(candidates[:, i], intervals, low[i], high[i])
@@ -108,7 +106,7 @@ class CorrectionDiagnostics:
             mixed_reward=row['mixed_rewards'], system_reward=np.full(len(IDS), row['system_reward']))
         thresholds = env.operation_reward.thresholds
         observed_inverse = inverses[row['sampled_actions'], np.arange(len(IDS))]
-        reference_bounds = (low, high) if two_stage else csv_bounds.T
+        reference_bounds = (low, high) if two_stage else (np.zeros_like(qmin), view.release_cap)
         checks = [
             np.isclose(qmin,reference_bounds[0]) & np.isclose(qmax,reference_bounds[1]),
             np.isclose(command, row['requested_normalized_actions']),
@@ -134,7 +132,7 @@ class CorrectionDiagnostics:
                 daily[term+'_requirement_m3s'] = req
                 for label, value in (
                         ('actual_violation',service_shortfall(req,release)>0),
-                        ('physically_unavoidable',service_shortfall(req,np.where(low>high,midpoint,high))>0),
+                        ('physically_unavoidable',service_shortfall(req,high)>0),
                         ('discrete_attainable',service_shortfall(req,rmax)==0)):
                     metrics[term+'_'+label+'_rate'] = np.where(enabled,value,np.nan)
         metrics['mapping_reward_check_failure_rate'] = ~np.all(np.broadcast_arrays(*checks),axis=0)
